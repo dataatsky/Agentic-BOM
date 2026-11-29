@@ -193,10 +193,11 @@ cat ./demo-out/dfir.ndjson
 ./bin/agbom-gate proxy \
   --agbom ./demo-out/agbom.json --sig ./demo-out/agbom.dsse.sig --pub-key ./demo-out/agbom.pub \
   --listen 127.0.0.1:8080 \
-  --routes "weather-mcp=https://weather.corp.internal/mcp,jira-mcp=https://jira.corp.internal/mcp" \
+  --routes-file ./examples/routes.json \
   --approval-webhook https://approvals.corp.internal/hook \
   --otlp-endpoint http://otel-collector.internal:4318
 ```
+*(Or pass inline routes with `--routes "weather-mcp=https://weather.corp.internal/mcp,jira-mcp=https://jira.corp.internal/mcp"`.)*
 
 ### 4. Runtime-to-Declared Reconciliation (Shadow Agent & Drift Detection)
 ```bash
@@ -207,6 +208,17 @@ cat ./demo-out/dfir.ndjson
 
 ### 5. CI/CD PR Authority Diff Gate
 Included in [`.github/workflows/agbom-diff.yml`](.github/workflows/agbom-diff.yml): runs `go test -race ./...`, diffs `agbom.json` against the PR base branch, posts/updates a sticky Markdown authority-diff comment on the pull request, and fails the check with exit code `2` on security-relevant drift.
+
+---
+
+## Documentation & Deployment Examples
+
+- **Enterprise Deployment & Integration Guide:** [`docs/enterprise-deployment.md`](docs/enterprise-deployment.md) — covers IDE stdio wrapping, Kubernetes sidecars, central multi-server gateways, CI/CD signing, HITL approval webhooks, SOC reconciliation, and a 30-60-90 day rollout playbook.
+- **Interactive Browser Tutorial:** [`docs/tutorial.html`](docs/tutorial.html) — 100% offline, 6-module hands-on walkthrough of RFC 8785 JCS, Ed25519 DSSE, Quarantine Proxy, PR Authority Diff, and Shadow AI Reconciliation.
+- **Ready-to-Use Deployment Templates (`examples/`):**
+  - [`examples/Dockerfile`](examples/Dockerfile) — multi-stage static Go build on `gcr.io/distroless/static-debian12:nonroot`.
+  - [`examples/routes.json`](examples/routes.json) — multi-server gateway route manifest with per-route mTLS & brokered OBO configuration.
+  - [`examples/k8s-sidecar-and-gateway.yaml`](examples/k8s-sidecar-and-gateway.yaml) — Kubernetes Pod Sidecar, Central MCP Gateway `Deployment` + `Service`, and hourly `agbom-gate reconcile` `CronJob`.
 
 ---
 
@@ -239,6 +251,12 @@ Included in [`.github/workflows/agbom-diff.yml`](.github/workflows/agbom-diff.ym
 │   └── vectors/                 # Standalone golden canonicalization & attack payload fixtures
 ├── .github/workflows/           # CI PR authority-diff workflow with sticky PR comment posting
 ├── .agents/                     # Antigravity workspace security rules & skills (/verify-agbom-gate, /extend-agbom-gate)
-├── docs/tutorial.html           # Interactive 6-module hands-on browser tutorial (JCS, DSSE, Quarantine Proxy, Diff & Reconcile)
+├── docs/
+│   ├── enterprise-deployment.md # Company integration & deployment guide (IDE, K8s sidecar, Gateway, CI/CD, SOC)
+│   └── tutorial.html            # Offline interactive 6-module hands-on browser tutorial
+├── examples/
+│   ├── Dockerfile               # Multi-stage distroless non-root container image
+│   ├── routes.json              # Multi-server HTTP Gateway route manifest (--routes-file)
+│   └── k8s-sidecar-and-gateway.yaml # Kubernetes Sidecar, Central Gateway, and Reconcile CronJob templates
 └── AGENTS.md                    # Workspace architecture & commands
 ```
