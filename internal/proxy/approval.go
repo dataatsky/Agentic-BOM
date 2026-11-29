@@ -57,7 +57,7 @@ func NewWebhookApprovalHook(webhookURL string, client *http.Client) ApprovalHook
 		if err != nil {
 			return ApprovalResponse{}, fmt.Errorf("approval webhook request failed: %w", err)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return ApprovalResponse{}, fmt.Errorf("approval webhook returned HTTP %d", resp.StatusCode)
 		}

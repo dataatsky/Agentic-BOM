@@ -79,16 +79,16 @@ func LoadJWSVerifyKey(raw []byte) (crypto.PublicKey, error) {
 			}
 			xb, err1 := base64.RawURLEncoding.DecodeString(jwk.X)
 			yb, err2 := base64.RawURLEncoding.DecodeString(jwk.Y)
-			if err1 != nil || err2 != nil || len(xb) == 0 || len(yb) == 0 {
+			if err1 != nil || err2 != nil || len(xb) == 0 || len(yb) == 0 || len(xb) > 32 || len(yb) > 32 {
 				return nil, errors.New("invalid P-256 JWK coordinates")
 			}
-			pub := &ecdsa.PublicKey{
-				Curve: elliptic.P256(),
-				X:     new(big.Int).SetBytes(xb),
-				Y:     new(big.Int).SetBytes(yb),
-			}
-			if !pub.Curve.IsOnCurve(pub.X, pub.Y) {
-				return nil, errors.New("P-256 JWK point is not on curve")
+			uncompressed := make([]byte, 65)
+			uncompressed[0] = 0x04
+			copy(uncompressed[1+(32-len(xb)):33], xb)
+			copy(uncompressed[33+(32-len(yb)):65], yb)
+			pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed)
+			if err != nil {
+				return nil, fmt.Errorf("P-256 JWK point invalid: %w", err)
 			}
 			return pub, nil
 		default:

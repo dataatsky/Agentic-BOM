@@ -21,8 +21,9 @@ linters:
         # Expected CLI behavior: launching user-configured MCP servers (--cmd),
         # brokered OBO token commands (--obo-token-cmd), and external KMS signers (--sign-cmd).
         - G204
-        # Expected CLI behavior: reading user-specified AgBOM, key, cert, and repo paths.
+        # Expected CLI behavior: reading/writing user-specified AgBOM, key, cert, and repo paths.
         - G304
+        - G703
         # Standard permissions (0755/0644) for non-secret AgBOM outputs and public keys.
         - G301
         - G306

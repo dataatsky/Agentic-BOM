@@ -384,7 +384,7 @@ func (p *HTTPQuarantineProxy) handleSSE(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "upstream SSE connect failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	defer upResp.Body.Close()
+	defer func() { _ = upResp.Body.Close() }()
 
 	if upResp.StatusCode < 200 || upResp.StatusCode >= 300 {
 		http.Error(w, fmt.Sprintf("upstream SSE status %d", upResp.StatusCode), http.StatusBadGateway)
@@ -611,7 +611,7 @@ func (p *HTTPQuarantineProxy) doUpstreamRPC(ctx context.Context, req rpcMsg, tra
 	if err != nil {
 		return rpcMsg{}, "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	sid := resp.Header.Get("Mcp-Session-Id")
 	if sid != "" {
