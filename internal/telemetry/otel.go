@@ -166,7 +166,7 @@ func BuildOTLPPayload(serviceName string, ev ACSEvent) ([]byte, error) {
 		attrs = append(attrs, kvString("agbom.event.reason", ev.Reason))
 	}
 
-	statusCode := otlpStatusOK
+	var statusCode int
 	statusMsg := ""
 	switch strings.ToUpper(ev.Severity) {
 	case "CRITICAL", "WARN":

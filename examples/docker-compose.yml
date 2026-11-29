@@ -17,7 +17,7 @@
 #        curl http://127.0.0.1:8080/metrics
 services:
   mock-weather-mcp:
-    image: golang:1.22-alpine
+    image: golang:1.27-alpine
     working_dir: /src
     volumes:
       - ..:/src:ro

@@ -16,7 +16,7 @@ const (
 	PropPromptsListSHA256   = "agbom:prompts_list_sha256"
 	PropResourcesListSHA256 = "agbom:resources_list_sha256"
 	PropToolPinsJSON        = "agbom:tool_pins_json"
-	PropTokenPassthru       = "agbom:token_passthrough"
+	PropTokenPassthru       = "agbom:token_passthrough" //nolint:gosec // CycloneDX property key name, not a credential
 	PropOwner               = "agbom:owner"
 	PropNHIPrincipal        = "agbom:nhi_principal"
 	PropAutonomyTier        = "agbom:autonomy_tier"

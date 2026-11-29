@@ -67,7 +67,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        go: ["1.22", "1.24"]
+        go: ["1.22", "stable"]
         exclude:
           - os: macos-latest
             go: "1.22"
@@ -97,7 +97,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "stable"
           cache: true
 
       - name: Run live HTTP Gateway rug-pull quarantine demo
