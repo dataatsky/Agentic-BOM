@@ -1,0 +1,263 @@
+# Kubernetes deployment examples for agbom-gate.
+#
+# This manifest contains two production patterns plus a scheduled SOC reconciliation job:
+#   1. Pod Sidecar Pattern: isolates a single AI agent's MCP traffic over localhost (127.0.0.1:8080).
+#   2. Central Multi-Server MCP Gateway: routes /mcp/{server-name} for multiple agents with
+#      per-server blast-radius isolation, mTLS, brokered OBO, and HITL webhook gating.
+#   3. Nightly Reconciliation CronJob: compares runtime telemetry against the signed AgBOM
+#      to catch shadow MCP servers or undeclared data stores.
+#
+# Prerequisites (create these in your namespace before applying):
+#   kubectl -n ai-platform create configmap agbom-signed-policy \
+#     --from-file=agbom.json=./agbom.json \
+#     --from-file=agbom.dsse.sig=./agbom.dsse.sig \
+#     --from-file=agbom.pub=./agbom.pub
+#
+#   kubectl -n ai-platform create configmap agbom-gateway-routes \
+#     --from-file=routes.json=./examples/routes.json
+#
+#   kubectl -n ai-platform create secret generic agbom-upstream-mtls \
+#     --from-file=client.crt=./certs/client.crt \
+#     --from-file=client.key=./certs/client.key \
+#     --from-file=ca.crt=./certs/ca.crt
+#
+#   kubectl -n ai-platform create secret generic agbom-obo-tokens \
+#     --from-literal=JIRA_MCP_OBO_TOKEN="replace-with-short-lived-brokered-token"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ai-platform
+---
+# =============================================================================
+# PATTERN 1: Kubernetes Sidecar (Agent Pod + Localhost agbom-gate Proxy)
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: secops-triage-agent
+  namespace: ai-platform
+  labels:
+    app: secops-triage-agent
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: secops-triage-agent
+  template:
+    metadata:
+      labels:
+        app: secops-triage-agent
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: agent-app
+          image: registry.corp.internal/ai/secops-triage-agent:1.0.0
+          env:
+            # Point the agent at the local agbom-gate sidecar rather than raw MCP servers.
+            - name: MCP_JIRA_URL
+              value: "http://127.0.0.1:8080/mcp/jira-mcp"
+            - name: MCP_WEATHER_URL
+              value: "http://127.0.0.1:8080/mcp/weather-mcp"
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+
+        - name: agbom-gate-sidecar
+          image: registry.corp.internal/security/agbom-gate:latest
+          args:
+            - "proxy"
+            - "--agbom=/etc/agbom/policy/agbom.json"
+            - "--sig=/etc/agbom/policy/agbom.dsse.sig"
+            - "--pub-key=/etc/agbom/policy/agbom.pub"
+            - "--listen=127.0.0.1:8080"
+            - "--routes-file=/etc/agbom/routes/routes.json"
+            - "--approval-webhook=https://approvals.corp.internal/api/v1/step-up"
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector.observability.svc.cluster.local:4318"
+            - name: JIRA_MCP_OBO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: agbom-obo-tokens
+                  key: JIRA_MCP_OBO_TOKEN
+          ports:
+            - name: mcp-proxy
+              containerPort: 8080
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "32Mi"
+            limits:
+              cpu: "250m"
+              memory: "128Mi"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: agbom-policy
+              mountPath: /etc/agbom/policy
+              readOnly: true
+            - name: agbom-routes
+              mountPath: /etc/agbom/routes
+              readOnly: true
+            - name: agbom-mtls
+              mountPath: /etc/agbom/certs
+              readOnly: true
+      volumes:
+        - name: agbom-policy
+          configMap:
+            name: agbom-signed-policy
+        - name: agbom-routes
+          configMap:
+            name: agbom-gateway-routes
+        - name: agbom-mtls
+          secret:
+            secretName: agbom-upstream-mtls
+---
+# =============================================================================
+# PATTERN 2: Central Multi-Server MCP Gateway (Shared Internal Service)
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agbom-mcp-gateway
+  namespace: ai-platform
+  labels:
+    app: agbom-mcp-gateway
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: agbom-mcp-gateway
+  template:
+    metadata:
+      labels:
+        app: agbom-mcp-gateway
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: agbom-gate
+          image: registry.corp.internal/security/agbom-gate:latest
+          args:
+            - "proxy"
+            - "--agbom=/etc/agbom/policy/agbom.json"
+            - "--sig=/etc/agbom/policy/agbom.dsse.sig"
+            - "--pub-key=/etc/agbom/policy/agbom.pub"
+            - "--listen=:8080"
+            - "--routes-file=/etc/agbom/routes/routes.json"
+            - "--approval-webhook=https://approvals.corp.internal/api/v1/step-up"
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector.observability.svc.cluster.local:4318"
+            - name: JIRA_MCP_OBO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: agbom-obo-tokens
+                  key: JIRA_MCP_OBO_TOKEN
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: agbom-policy
+              mountPath: /etc/agbom/policy
+              readOnly: true
+            - name: agbom-routes
+              mountPath: /etc/agbom/routes
+              readOnly: true
+            - name: agbom-mtls
+              mountPath: /etc/agbom/certs
+              readOnly: true
+      volumes:
+        - name: agbom-policy
+          configMap:
+            name: agbom-signed-policy
+        - name: agbom-routes
+          configMap:
+            name: agbom-gateway-routes
+        - name: agbom-mtls
+          secret:
+            secretName: agbom-upstream-mtls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agbom-mcp-gateway
+  namespace: ai-platform
+spec:
+  type: ClusterIP
+  selector:
+    app: agbom-mcp-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# =============================================================================
+# PATTERN 3: Scheduled SOC Reconciliation (Shadow AI & Drift Audit CronJob)
+# =============================================================================
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: agbom-reconcile-audit
+  namespace: ai-platform
+spec:
+  schedule: "0 * * * *" # Hourly
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          containers:
+            - name: reconcile
+              image: registry.corp.internal/security/agbom-gate:latest
+              args:
+                - "reconcile"
+                - "--agbom=/etc/agbom/policy/agbom.json"
+                - "--sig=/etc/agbom/policy/agbom.dsse.sig"
+                - "--pub-key=/etc/agbom/policy/agbom.pub"
+                - "--telemetry=/var/log/agbom/acs-events.ndjson"
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 65532
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: agbom-policy
+                  mountPath: /etc/agbom/policy
+                  readOnly: true
+                - name: telemetry-export
+                  mountPath: /var/log/agbom
+                  readOnly: true
+          volumes:
+            - name: agbom-policy
+              configMap:
+                name: agbom-signed-policy
+            - name: telemetry-export
+              persistentVolumeClaim:
+                claimName: agbom-telemetry-pvc

@@ -1,0 +1,21 @@
+{
+  "routes": {
+    "jira-mcp": {
+      "endpoint_url": "https://jira-mcp.corp.internal/mcp",
+      "tls_cert": "/etc/agbom/certs/client.crt",
+      "tls_key": "/etc/agbom/certs/client.key",
+      "tls_ca": "/etc/agbom/certs/ca.crt",
+      "obo_token_env": "JIRA_MCP_OBO_TOKEN"
+    },
+    "billing-mcp": {
+      "endpoint_url": "https://billing-mcp.corp.internal/mcp",
+      "tls_cert": "/etc/agbom/certs/client.crt",
+      "tls_key": "/etc/agbom/certs/client.key",
+      "tls_ca": "/etc/agbom/certs/ca.crt",
+      "obo_token_cmd": "/usr/local/bin/fetch-obo-token --audience billing-mcp"
+    },
+    "weather-mcp": {
+      "endpoint_url": "https://weather-mcp.corp.internal/mcp"
+    }
+  }
+}

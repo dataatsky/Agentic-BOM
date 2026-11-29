@@ -465,6 +465,7 @@ func runProxy(args []string) {
 	listenAddr := fs.String("listen", "", "Listen address (e.g. 127.0.0.1:8080) for Streamable HTTP proxy/gateway mode")
 	upstreamURL := fs.String("upstream-url", "", "Upstream Streamable HTTP MCP endpoint URL (single-server HTTP mode)")
 	routesSpec := fs.String("routes", "", "Comma-separated multi-server gateway routes: name1=https://...,name2=https://...")
+	routesFile := fs.String("routes-file", "", "Optional JSON file defining multi-server gateway routes with per-route TLS/OBO overrides")
 	approvalWebhook := fs.String("approval-webhook", "", "Optional HTTPS/HTTP webhook URL for HITL step-up approval callbacks")
 	tlsCert := fs.String("tls-cert", "", "Client mTLS certificate PEM path for upstream HTTPS")
 	tlsKey := fs.String("tls-key", "", "Client mTLS private key PEM path for upstream HTTPS")
@@ -476,19 +477,19 @@ func runProxy(args []string) {
 	otlpEndpoint := fs.String("otlp-endpoint", "", "Optional OTLP/HTTP endpoint (defaults to OTEL_EXPORTER_OTLP_ENDPOINT)")
 	_ = fs.Parse(args)
 
-	gatewayMode := strings.TrimSpace(*routesSpec) != ""
+	gatewayMode := strings.TrimSpace(*routesSpec) != "" || strings.TrimSpace(*routesFile) != ""
 	httpMode := gatewayMode || *listenAddr != "" || *upstreamURL != ""
 	if gatewayMode && *listenAddr == "" {
-		fatal("--listen is required with --routes")
+		fatal("--listen is required with --routes or --routes-file")
 	}
 	if !gatewayMode && *serverName == "" {
-		fatal("--server-name is required (or use --routes for multi-server HTTP gateway mode)")
+		fatal("--server-name is required (or use --routes / --routes-file for multi-server HTTP gateway mode)")
 	}
 	if httpMode && !gatewayMode && (*listenAddr == "" || *upstreamURL == "") {
 		fatal("both --listen and --upstream-url are required for single-server Streamable HTTP proxy mode")
 	}
 	if !httpMode && *cmdBin == "" {
-		fatal("either --cmd (stdio mode), --listen + --upstream-url, or --listen + --routes is required")
+		fatal("either --cmd (stdio mode), --listen + --upstream-url, or --listen + --routes/--routes-file is required")
 	}
 
 	agbomBytes, err := os.ReadFile(*agbomPath)
@@ -541,19 +542,9 @@ func runProxy(args []string) {
 	}
 
 	if gatewayMode {
-		routes := make(map[string]mcpclient.HTTPConfig)
-		for _, item := range strings.Split(*routesSpec, ",") {
-			item = strings.TrimSpace(item)
-			if item == "" {
-				continue
-			}
-			parts := strings.SplitN(item, "=", 2)
-			if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
-				fatal("invalid --routes entry %q (expected name=url)", item)
-			}
-			cfg := baseHTTPCfg
-			cfg.EndpointURL = strings.TrimSpace(parts[1])
-			routes[strings.TrimSpace(parts[0])] = cfg
+		routes, err := loadGatewayRoutes(*routesSpec, *routesFile, baseHTTPCfg)
+		if err != nil {
+			fatal("%v", err)
 		}
 		gw, err := proxy.NewHTTPGateway(&doc, logger, routes, approvalHook)
 		if err != nil {
@@ -671,6 +662,88 @@ func resolveEnvToken(envName string) string {
 		return ""
 	}
 	return strings.TrimSpace(os.Getenv(envName))
+}
+
+type routeFileEntry struct {
+	EndpointURL            string `json:"endpoint_url"`
+	TLSCert                string `json:"tls_cert,omitempty"`
+	TLSKey                 string `json:"tls_key,omitempty"`
+	TLSCA                  string `json:"tls_ca,omitempty"`
+	OBOTokenEnv            string `json:"obo_token_env,omitempty"`
+	OBOTokenCmd            string `json:"obo_token_cmd,omitempty"`
+	AllowInsecureLocalhost *bool  `json:"allow_insecure_localhost,omitempty"`
+}
+
+type routesFileDoc struct {
+	Routes map[string]routeFileEntry `json:"routes"`
+}
+
+func loadGatewayRoutes(routesSpec, routesFile string, baseHTTPCfg mcpclient.HTTPConfig) (map[string]mcpclient.HTTPConfig, error) {
+	routes := make(map[string]mcpclient.HTTPConfig)
+
+	if strings.TrimSpace(routesFile) != "" {
+		raw, err := os.ReadFile(routesFile)
+		if err != nil {
+			return nil, fmt.Errorf("read --routes-file: %w", err)
+		}
+		if _, err := canon.DecodeStrictJSON(raw); err != nil {
+			return nil, fmt.Errorf("parse --routes-file: %w", err)
+		}
+		var doc routesFileDoc
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return nil, fmt.Errorf("parse --routes-file: %w", err)
+		}
+		if len(doc.Routes) == 0 {
+			return nil, fmt.Errorf("--routes-file %q contains no routes", routesFile)
+		}
+		for name, entry := range doc.Routes {
+			name = strings.TrimSpace(name)
+			url := strings.TrimSpace(entry.EndpointURL)
+			if name == "" || url == "" {
+				return nil, fmt.Errorf("invalid route entry %q in --routes-file: endpoint_url is required", name)
+			}
+			cfg := baseHTTPCfg
+			cfg.EndpointURL = url
+			if strings.TrimSpace(entry.TLSCert) != "" {
+				cfg.TLSCertPath = strings.TrimSpace(entry.TLSCert)
+			}
+			if strings.TrimSpace(entry.TLSKey) != "" {
+				cfg.TLSKeyPath = strings.TrimSpace(entry.TLSKey)
+			}
+			if strings.TrimSpace(entry.TLSCA) != "" {
+				cfg.TLSCAPath = strings.TrimSpace(entry.TLSCA)
+			}
+			if strings.TrimSpace(entry.OBOTokenEnv) != "" {
+				cfg.OBOToken = resolveEnvToken(entry.OBOTokenEnv)
+			}
+			if strings.TrimSpace(entry.OBOTokenCmd) != "" {
+				cfg.OBOTokenCmd = strings.TrimSpace(entry.OBOTokenCmd)
+			}
+			if entry.AllowInsecureLocalhost != nil {
+				cfg.AllowInsecureLocalhost = *entry.AllowInsecureLocalhost
+			}
+			routes[name] = cfg
+		}
+	}
+
+	for _, item := range strings.Split(routesSpec, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		parts := strings.SplitN(item, "=", 2)
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return nil, fmt.Errorf("invalid --routes entry %q (expected name=url)", item)
+		}
+		cfg := baseHTTPCfg
+		cfg.EndpointURL = strings.TrimSpace(parts[1])
+		routes[strings.TrimSpace(parts[0])] = cfg
+	}
+
+	if len(routes) == 0 {
+		return nil, fmt.Errorf("no gateway routes configured")
+	}
+	return routes, nil
 }
 
 func loadBOM(path string) *bom.BOM {
