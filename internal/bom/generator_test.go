@@ -168,15 +168,15 @@ func TestA2ACardES256PEMAndJWKAndTamperFailsClosed(t *testing.T) {
 		t.Fatalf("LoadJWSVerifyKey PEM: %v", err)
 	}
 
-	xBuf := make([]byte, 32)
-	yBuf := make([]byte, 32)
-	priv.PublicKey.X.FillBytes(xBuf)
-	priv.PublicKey.Y.FillBytes(yBuf)
+	pubBytes, err := priv.PublicKey.Bytes()
+	if err != nil || len(pubBytes) != 65 {
+		t.Fatalf("encode ecdsa public key bytes: %v (len=%d)", err, len(pubBytes))
+	}
 	jwkBytes, _ := json.Marshal(map[string]string{
 		"kty": "EC",
 		"crv": "P-256",
-		"x":   base64.RawURLEncoding.EncodeToString(xBuf),
-		"y":   base64.RawURLEncoding.EncodeToString(yBuf),
+		"x":   base64.RawURLEncoding.EncodeToString(pubBytes[1:33]),
+		"y":   base64.RawURLEncoding.EncodeToString(pubBytes[33:65]),
 	})
 	loadedJWK, err := LoadJWSVerifyKey(jwkBytes)
 	if err != nil {

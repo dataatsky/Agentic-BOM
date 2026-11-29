@@ -1,6 +1,6 @@
 # agbom-gate — Agent Bill of Materials (AgBOM) & MCP Quarantine Proxy
 
-`agbom-gate` is a zero-dependency Go 1.22+ CLI and fail-closed MCP security proxy implementing signed **CycloneDX 1.6 Agent Bills of Materials (AgBOM)** aligned with the **OWASP Agent Observability Standard (AOS)** and **Agent Control Standard (ACS)**.
+`agbom-gate` is a zero-dependency Go 1.27+ CLI and fail-closed MCP security proxy implementing signed **CycloneDX 1.6 Agent Bills of Materials (AgBOM)** aligned with the **OWASP Agent Observability Standard (AOS)** and **Agent Control Standard (ACS)**.
 
 ## Architecture Overview
 

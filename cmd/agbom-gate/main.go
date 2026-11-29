@@ -564,11 +564,11 @@ func runProxy(args []string) {
 
 	var logWriter io.Writer = os.Stderr
 	if *telemetryLog != "" {
-		f, err := os.OpenFile(*telemetryLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		f, err := os.OpenFile(*telemetryLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		if err != nil {
 			fatal("open telemetry log: %v", err)
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		logWriter = f
 	}
 
