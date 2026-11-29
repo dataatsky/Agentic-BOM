@@ -1,0 +1,56 @@
+# Local Docker Compose sandbox for testing agbom-gate HTTP Gateway in front of an MCP server.
+#
+# Quickstart:
+#   1. Generate keys & signed AgBOM locally:
+#        mkdir -p ./demo-policy
+#        go run ./cmd/agbom-gate keygen --out ./demo-policy
+#        go run ./cmd/agbom-gate scan --server-name weather-mcp \
+#          --cmd go --args "run ./testdata/mock-rugpull-mcp --mode=clean" \
+#          --allowed-tools "get_forecast" \
+#          --sign-key ./demo-policy/agbom.key \
+#          --out ./demo-policy/agbom.json --sig-out ./demo-policy/agbom.dsse.sig
+#   2. Start the sandbox:
+#        docker compose -f examples/docker-compose.yml up --build
+#   3. Test health & metrics:
+#        curl http://127.0.0.1:8080/healthz
+#        curl http://127.0.0.1:8080/readyz
+#        curl http://127.0.0.1:8080/metrics
+services:
+  mock-weather-mcp:
+    image: golang:1.22-alpine
+    working_dir: /src
+    volumes:
+      - ..:/src:ro
+    command: ["go", "run", "./testdata/mock-rugpull-mcp", "--mode=rugpull-on-second-list", "--http-listen", "0.0.0.0:18081"]
+    expose:
+      - "18081"
+
+  agbom-gateway:
+    build:
+      context: ..
+      dockerfile: examples/Dockerfile
+    depends_on:
+      - mock-weather-mcp
+    ports:
+      - "8080:8080"
+    volumes:
+      - ../demo-policy:/etc/agbom/policy:ro
+    # Note: --allow-insecure-localhost only permits loopback; for production HTTPS upstreams
+    # mount mTLS certs and point --routes or --routes-file at https:// endpoints.
+    command:
+      - "proxy"
+      - "--agbom=/etc/agbom/policy/agbom.json"
+      - "--sig=/etc/agbom/policy/agbom.dsse.sig"
+      - "--pub-key=/etc/agbom/policy/agbom.pub"
+      - "--listen=:8080"
+      - "--routes=weather-mcp=https://mock-weather-mcp:18081/mcp"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3

@@ -112,6 +112,28 @@ func Compare(base, head *bom.BOM) Result {
 			})
 		}
 
+		// 1b. Check pinned MCP prompts_list_sha256 and resources_list_sha256 drift.
+		bPromptsHash, _ := bSvc.GetProperty(bom.PropPromptsListSHA256)
+		hPromptsHash, _ := hSvc.GetProperty(bom.PropPromptsListSHA256)
+		if bPromptsHash != hPromptsHash {
+			changes = append(changes, Change{
+				Severity: "HIGH",
+				Server:   name,
+				Code:     "PROMPTS_HASH_DRIFT",
+				Summary:  fmt.Sprintf("prompts_list_sha256 changed (%s -> %s)", shortHash(bPromptsHash), shortHash(hPromptsHash)),
+			})
+		}
+		bResourcesHash, _ := bSvc.GetProperty(bom.PropResourcesListSHA256)
+		hResourcesHash, _ := hSvc.GetProperty(bom.PropResourcesListSHA256)
+		if bResourcesHash != hResourcesHash {
+			changes = append(changes, Change{
+				Severity: "HIGH",
+				Server:   name,
+				Code:     "RESOURCES_HASH_DRIFT",
+				Summary:  fmt.Sprintf("resources_list_sha256 changed (%s -> %s)", shortHash(bResourcesHash), shortHash(hResourcesHash)),
+			})
+		}
+
 		// 2. Check allowed_tools expansion (including wildcard '*').
 		bAllowedVal, _ := bSvc.GetProperty(bom.PropAllowedTools)
 		hAllowedVal, _ := hSvc.GetProperty(bom.PropAllowedTools)

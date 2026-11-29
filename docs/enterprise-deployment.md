@@ -121,6 +121,9 @@ agbom-gate proxy \
 **Why teams choose the Gateway pattern:**
 - **Blast-radius isolation:** Each `/mcp/{server-name}` route maintains an independent quarantine state machine. If `weather-mcp` drifts and enters `QUARANTINED`, `jira-mcp` continues operating normally.
 - **No token passthrough:** The gateway strips inbound client `Authorization` headers and authenticates upstream using per-route mTLS (`tls_cert`, `tls_key`, `tls_ca`) and externally brokered On-Behalf-Of tokens (`obo_token_env` or `obo_token_cmd`).
+- **Native inbound HTTPS & mTLS:** When not running behind a service mesh (Istio/Linkerd), pass `--server-tls-cert`, `--server-tls-key`, and optionally `--server-tls-client-ca` to enforce TLS 1.2+ and client-certificate authentication on `--listen`.
+- **Kubernetes Probes, Prometheus Metrics & Graceful Shutdown:** Exposes `GET /healthz`, `GET /readyz` (returns HTTP `200` while at least one route is healthy, `503` if all routes are quarantined), and `GET /metrics` (Prometheus 0.0.4 text format). Handles `SIGINT`/`SIGTERM` by draining active requests/SSE streams (10s grace window) and flushing OTLP spans before exit.
+- **Full MCP Surface Pinning:** In addition to `tools/list`, when an upstream MCP server advertises `prompts` or `resources` capabilities, `agbom-gate scan` pins `agbom:prompts_list_sha256` and `agbom:resources_list_sha256`, `agbom-gate diff` flags `PROMPTS_HASH_DRIFT` / `RESOURCES_HASH_DRIFT`, and `agbom-gate proxy` quarantines drifted prompt templates or resources (including mid-session `notifications/prompts/list_changed` and `notifications/resources/list_changed`).
 - **Undeclared server blocking:** Requests to `/mcp/unknown-server` fail closed with HTTP `404` and JSON-RPC `-32098`.
 
 ---
@@ -220,9 +223,24 @@ Exits `2` and prints a Markdown incident report if telemetry contains:
 
 ## 5. Signing Key Lifecycle & Operational Troubleshooting
 
-### Key Management Best Practices
-- Generate signing keys offline or in KMS/Vault (`agbom-gate keygen`), store `agbom.key` strictly in CI release secrets, and pin `agbom.pub` in production deployments.
-- To rotate keys: generate a new keypair, re-sign `agbom.json` in CI, roll out the updated `agbom.pub` + `agbom.dsse.sig` atomically via your ConfigMap/release bundle, and revoke the old private key.
+### Key Management & Keyless / KMS / Sigstore Signing
+- **Local Ed25519 keys:** Generate keys offline (`agbom-gate keygen`), store `agbom.key` strictly in CI release secrets, and pin `agbom.pub` in production deployments.
+- **External KMS / Vault Transit / Sigstore Cosign (`--sign-cmd`):** Instead of holding a long-lived private key file in CI, pass `--sign-cmd` and `--sign-key-id` to `agbom-gate scan`. `agbom-gate` pipes the exact **DSSEv1 PAE** bytes to the command's `stdin` and accepts either raw or standard base64 signature bytes (Ed25519 or ECDSA P-256/P-384 ASN.1 DER) from `stdout`:
+  ```bash
+  agbom-gate scan \
+    --repo . --probe-discovered \
+    --sign-cmd "/usr/local/bin/kms-sign-pae --key-arn arn:aws:kms:us-east-1:123456789012:key/agbom" \
+    --sign-key-id "arn:aws:kms:us-east-1:123456789012:key/agbom" \
+    --out ./dist/agbom.json --sig-out ./dist/agbom.dsse.sig
+  ```
+- **Polymorphic verification:** `agbom-gate proxy` and `agbom-gate reconcile` accept Ed25519 (base64, PEM, or JWK) as well as **ECDSA P-256 / P-384** (PEM SPKI or JWK — standard for AWS KMS, GCP KMS, Vault Transit, and Sigstore Fulcio) via `--pub-key`.
+- **Rotation:** Generate a new keypair (or KMS key version), re-sign `agbom.json` in CI, roll out the updated `agbom.pub` + `agbom.dsse.sig` atomically via your ConfigMap/release bundle, and revoke the old key.
+
+### Local 30-Second Enterprise Sandbox
+Run [`examples/demo-rugpull.sh`](../examples/demo-rugpull.sh) to see the entire HTTP Gateway, `/healthz`, `/readyz`, `/metrics`, live rug-pull quarantine (`-32099`), DFIR redaction, and `agbom-gate reconcile` flow locally with zero external infrastructure:
+```bash
+bash examples/demo-rugpull.sh
+```
 
 ### Proxy JSON-RPC Error Reference
 

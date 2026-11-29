@@ -48,6 +48,10 @@ spec:
     metadata:
       labels:
         app: secops-triage-agent
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
     spec:
       automountServiceAccountToken: false
       containers:
@@ -87,6 +91,18 @@ spec:
           ports:
             - name: mcp-proxy
               containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: mcp-proxy
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: mcp-proxy
+            initialDelaySeconds: 2
+            periodSeconds: 10
           resources:
             requests:
               cpu: "50m"
@@ -141,8 +157,13 @@ spec:
     metadata:
       labels:
         app: agbom-mcp-gateway
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
       containers:
         - name: agbom-gate
           image: registry.corp.internal/security/agbom-gate:latest
@@ -154,6 +175,10 @@ spec:
             - "--listen=:8080"
             - "--routes-file=/etc/agbom/routes/routes.json"
             - "--approval-webhook=https://approvals.corp.internal/api/v1/step-up"
+            # Optional: terminate inbound HTTPS/mTLS directly if not using a service mesh:
+            # - "--server-tls-cert=/etc/agbom/server-tls/tls.crt"
+            # - "--server-tls-key=/etc/agbom/server-tls/tls.key"
+            # - "--server-tls-client-ca=/etc/agbom/server-tls/ca.crt"
           env:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: "http://otel-collector.observability.svc.cluster.local:4318"
@@ -165,6 +190,18 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
           resources:
             requests:
               cpu: "100m"

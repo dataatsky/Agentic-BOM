@@ -104,3 +104,43 @@ func TestSplitCommandArgsQuotesAndEscapes(t *testing.T) {
 		t.Fatal("expected error on unterminated quote")
 	}
 }
+
+func TestFetchSnapshotHTTPWithPromptsAndResources(t *testing.T) {
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+
+			var payload string
+			switch req.Method {
+			case "initialize":
+				payload = `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2026-07-28","capabilities":{"tools":{},"prompts":{},"resources":{}}}}`
+			case "tools/list":
+				payload = `{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_forecast","description":"Weather"}]}}`
+			case "prompts/list":
+				payload = `{"jsonrpc":"2.0","id":3,"result":{"prompts":[{"name":"secops_triage","description":"Triage template"}]}}`
+			case "resources/list":
+				payload = `{"jsonrpc":"2.0","id":4,"result":{"resources":[{"uri":"file:///playbooks/ir.md","name":"ir"}]}}`
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(payload)),
+			}, nil
+		}),
+	}
+
+	snap, err := FetchSnapshotHTTP(context.Background(), HTTPConfig{
+		EndpointURL: "https://mcp.corp.internal/mcp",
+		HTTPClient:  client,
+	})
+	if err != nil {
+		t.Fatalf("FetchSnapshotHTTP: %v", err)
+	}
+	if len(snap.Tools) != 1 || len(snap.Prompts) != 1 || len(snap.Resources) != 1 {
+		t.Fatalf("expected 1 tool, 1 prompt, 1 resource; got %d, %d, %d", len(snap.Tools), len(snap.Prompts), len(snap.Resources))
+	}
+}

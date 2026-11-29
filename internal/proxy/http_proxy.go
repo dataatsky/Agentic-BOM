@@ -115,9 +115,22 @@ func (g *HTTPGateway) ProxyFor(serverName string) *HTTPQuarantineProxy {
 	return g.proxies[serverName]
 }
 
-// ServeHTTP dispatches /mcp/{server-name} to the matching isolated HTTPQuarantineProxy.
+// ServeHTTP dispatches /healthz, /readyz, /metrics, and /mcp/{server-name}
+// to the matching isolated HTTPQuarantineProxy.
 // Undeclared server names fail closed with HTTP 404 and JSON-RPC -32098.
 func (g *HTTPGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/healthz":
+		serveHealthz(w, r)
+		return
+	case "/readyz":
+		serveReadyz(w, r, g.MetricsSnapshots())
+		return
+	case "/metrics":
+		serveMetrics(w, r, g.MetricsSnapshots())
+		return
+	}
+
 	trimmed := strings.TrimPrefix(r.URL.Path, "/mcp/")
 	serverName := strings.SplitN(strings.TrimPrefix(trimmed, "/"), "/", 2)[0]
 	if serverName == "" {
@@ -140,6 +153,15 @@ func (g *HTTPGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hp.ServeHTTP(w, r)
+}
+
+// MetricsSnapshots returns point-in-time metrics for every guarded server in the gateway.
+func (g *HTTPGateway) MetricsSnapshots() []ServerMetrics {
+	out := make([]ServerMetrics, 0, len(g.proxies))
+	for _, hp := range g.proxies {
+		out = append(out, hp.MetricsSnapshot())
+	}
+	return out
 }
 
 // ServeHTTP handles MCP Streamable HTTP POST (JSON-RPC), GET (SSE notifications), and DELETE (session end).
@@ -215,6 +237,7 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 	}
 
 	if p.core.State() == StateQuarantined {
+		p.core.RecordQuarantinedRejection(msg.Method)
 		writeHTTPRPCError(w, msg.ID, ErrCodeQuarantined, "MCP_SERVER_QUARANTINED_HASH_MISMATCH")
 		return
 	}
@@ -238,6 +261,56 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		resBytes, _ := json.Marshal(map[string]any{"tools": filtered})
+		writeHTTPRPC(w, rpcMsg{
+			JSONRPC: "2.0",
+			ID:      msg.ID,
+			Result:  resBytes,
+		})
+
+	case "prompts/list":
+		if !p.core.HasPinnedPrompts() {
+			respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent)
+			if err != nil {
+				writeHTTPRPCError(w, msg.ID, -32603, err.Error())
+				return
+			}
+			if sid != "" {
+				w.Header().Set("Mcp-Session-Id", sid)
+			}
+			writeHTTPRPC(w, respMsg)
+			return
+		}
+		items, err := p.verifyPromptsHTTP(r.Context(), traceParent)
+		if err != nil {
+			writeHTTPRPCError(w, msg.ID, ErrCodeQuarantined, "MCP_SERVER_QUARANTINED_HASH_MISMATCH: "+err.Error())
+			return
+		}
+		resBytes, _ := json.Marshal(map[string]any{"prompts": items})
+		writeHTTPRPC(w, rpcMsg{
+			JSONRPC: "2.0",
+			ID:      msg.ID,
+			Result:  resBytes,
+		})
+
+	case "resources/list":
+		if !p.core.HasPinnedResources() {
+			respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent)
+			if err != nil {
+				writeHTTPRPCError(w, msg.ID, -32603, err.Error())
+				return
+			}
+			if sid != "" {
+				w.Header().Set("Mcp-Session-Id", sid)
+			}
+			writeHTTPRPC(w, respMsg)
+			return
+		}
+		items, err := p.verifyResourcesHTTP(r.Context(), traceParent)
+		if err != nil {
+			writeHTTPRPCError(w, msg.ID, ErrCodeQuarantined, "MCP_SERVER_QUARANTINED_HASH_MISMATCH: "+err.Error())
+			return
+		}
+		resBytes, _ := json.Marshal(map[string]any{"resources": items})
 		writeHTTPRPC(w, rpcMsg{
 			JSONRPC: "2.0",
 			ID:      msg.ID,
@@ -343,10 +416,25 @@ func (p *HTTPQuarantineProxy) handleSSE(w http.ResponseWriter, r *http.Request, 
 		dataLines = dataLines[:0]
 
 		var notif rpcMsg
-		if json.Unmarshal([]byte(payload), &notif) == nil && notif.Method == "notifications/tools/list_changed" {
-			// CRITICAL: Intercept SSE list_changed; re-verify upstream tools/list before forwarding.
-			if _, err := p.verifyAndFilterHTTP(r.Context(), traceParent); err != nil {
-				return false
+		if json.Unmarshal([]byte(payload), &notif) == nil {
+			switch notif.Method {
+			case "notifications/tools/list_changed":
+				// CRITICAL: Intercept SSE list_changed; re-verify upstream tools/list before forwarding.
+				if _, err := p.verifyAndFilterHTTP(r.Context(), traceParent); err != nil {
+					return false
+				}
+			case "notifications/prompts/list_changed":
+				if p.core.HasPinnedPrompts() {
+					if _, err := p.verifyPromptsHTTP(r.Context(), traceParent); err != nil {
+						return false
+					}
+				}
+			case "notifications/resources/list_changed":
+				if p.core.HasPinnedResources() {
+					if _, err := p.verifyResourcesHTTP(r.Context(), traceParent); err != nil {
+						return false
+					}
+				}
 			}
 		}
 
@@ -449,6 +537,66 @@ func (p *HTTPQuarantineProxy) verifyAndFilterHTTP(ctx context.Context, tracePare
 		}
 		return allTools, nil
 	})
+}
+
+func (p *HTTPQuarantineProxy) verifyPromptsHTTP(ctx context.Context, traceParent string) ([]json.RawMessage, error) {
+	return p.core.VerifyPromptsWithFetcher(traceParent, func() ([]json.RawMessage, error) {
+		return p.fetchHTTPPaginated(ctx, "prompts/list", "prompts", traceParent)
+	})
+}
+
+func (p *HTTPQuarantineProxy) verifyResourcesHTTP(ctx context.Context, traceParent string) ([]json.RawMessage, error) {
+	return p.core.VerifyResourcesWithFetcher(traceParent, func() ([]json.RawMessage, error) {
+		return p.fetchHTTPPaginated(ctx, "resources/list", "resources", traceParent)
+	})
+}
+
+func (p *HTTPQuarantineProxy) fetchHTTPPaginated(ctx context.Context, method, listField, traceParent string) ([]json.RawMessage, error) {
+	var all []json.RawMessage
+	var cursor string
+	completed := false
+	for page := 0; page < MaxPages; page++ {
+		paramsBytes := []byte("{}")
+		if cursor != "" {
+			paramsBytes, _ = json.Marshal(map[string]any{"cursor": cursor})
+		}
+		respMsg, _, err := p.doUpstreamRPC(ctx, rpcMsg{
+			JSONRPC: "2.0",
+			ID:      p.nextReqID(),
+			Method:  method,
+			Params:  paramsBytes,
+		}, traceParent)
+		if err != nil {
+			return nil, fmt.Errorf("upstream %s error: %w", method, err)
+		}
+		if respMsg.Error != nil {
+			return nil, errors.New(respMsg.Error.Message)
+		}
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal(respMsg.Result, &rawMap); err != nil {
+			return nil, fmt.Errorf("malformed %s json: %w", method, err)
+		}
+		if rawItems, ok := rawMap[listField]; ok && len(rawItems) > 0 && string(rawItems) != "null" {
+			var items []json.RawMessage
+			if err := json.Unmarshal(rawItems, &items); err != nil {
+				return nil, fmt.Errorf("malformed %s.%s json: %w", method, listField, err)
+			}
+			all = append(all, items...)
+		}
+		var nextCursor string
+		if rawCur, ok := rawMap["nextCursor"]; ok {
+			_ = json.Unmarshal(rawCur, &nextCursor)
+		}
+		if nextCursor == "" {
+			completed = true
+			break
+		}
+		cursor = nextCursor
+	}
+	if !completed {
+		return nil, fmt.Errorf("%s exceeded max pagination limit (%d pages)", method, MaxPages)
+	}
+	return all, nil
 }
 
 func (p *HTTPQuarantineProxy) doUpstreamRPC(ctx context.Context, req rpcMsg, traceParent string) (rpcMsg, string, error) {

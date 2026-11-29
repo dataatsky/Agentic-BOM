@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/secops/agbom-gate/internal/bom"
@@ -53,16 +54,27 @@ type rpcErr struct {
 // QuarantineProxy sits between an AI client and a single upstream MCP server over stdio pipes,
 // and also serves as the core fail-closed policy engine shared with HTTPQuarantineProxy.
 type QuarantineProxy struct {
-	serverName      string
-	nhiPrincipal    string
-	expectedHash    string
-	expectedPins    []canon.ToolPin
-	allowAllTools   bool
-	allowedTools    map[string]struct{}
-	stepUpTools     map[string]struct{}
-	approvalHook    ApprovalHook
-	upstreamTimeout time.Duration
-	logger          *telemetry.Logger
+	serverName            string
+	nhiPrincipal          string
+	expectedHash          string
+	expectedPromptsHash   string
+	expectedResourcesHash string
+	expectedPins          []canon.ToolPin
+	allowAllTools         bool
+	allowedTools          map[string]struct{}
+	stepUpTools           map[string]struct{}
+	approvalHook          ApprovalHook
+	upstreamTimeout       time.Duration
+	logger                *telemetry.Logger
+
+	callsAllowed            atomic.Uint64
+	callsBlockedNotAllowed  atomic.Uint64
+	callsBlockedStepUp      atomic.Uint64
+	callsBlockedSchema      atomic.Uint64
+	callsBlockedQuarantined atomic.Uint64
+	callsBlockedUnverified  atomic.Uint64
+	stepUpApproved          atomic.Uint64
+	quarantines             atomic.Uint64
 
 	stateMu         sync.Mutex
 	state           State
@@ -89,6 +101,8 @@ func NewQuarantineProxy(svc *bom.Component, logger *telemetry.Logger) (*Quaranti
 	if !ok || expectedHash == "" {
 		return nil, fmt.Errorf("service %q missing %s property", svc.Name, bom.PropToolsListSHA256)
 	}
+	expectedPromptsHash, _ := svc.GetProperty(bom.PropPromptsListSHA256)
+	expectedResourcesHash, _ := svc.GetProperty(bom.PropResourcesListSHA256)
 	pins, err := svc.ToolPins()
 	if err != nil {
 		return nil, fmt.Errorf("parse tool pins: %w", err)
@@ -104,20 +118,55 @@ func NewQuarantineProxy(svc *bom.Component, logger *telemetry.Logger) (*Quaranti
 	}
 
 	return &QuarantineProxy{
-		serverName:      svc.Name,
-		expectedHash:    expectedHash,
-		expectedPins:    pins,
-		allowAllTools:   allowAll,
-		allowedTools:    allowedSet,
-		stepUpTools:     bom.ParseCSVProperty(stepUpVal),
-		upstreamTimeout: defaultUpstreamTimeout,
-		logger:          logger,
-		state:           StateUnverified,
-		pinnedSchemas:   make(map[string]*CompiledSchema),
-		pending:         make(map[string]chan rpcMsg),
-		upClosed:        make(chan struct{}),
-		quarantinedCh:   make(chan struct{}),
+		serverName:            svc.Name,
+		expectedHash:          expectedHash,
+		expectedPromptsHash:   strings.TrimSpace(expectedPromptsHash),
+		expectedResourcesHash: strings.TrimSpace(expectedResourcesHash),
+		expectedPins:          pins,
+		allowAllTools:         allowAll,
+		allowedTools:          allowedSet,
+		stepUpTools:           bom.ParseCSVProperty(stepUpVal),
+		upstreamTimeout:       defaultUpstreamTimeout,
+		logger:                logger,
+		state:                 StateUnverified,
+		pinnedSchemas:         make(map[string]*CompiledSchema),
+		pending:               make(map[string]chan rpcMsg),
+		upClosed:              make(chan struct{}),
+		quarantinedCh:         make(chan struct{}),
 	}, nil
+}
+
+// HasPinnedPrompts reports whether the signed AgBOM pins agbom:prompts_list_sha256.
+func (p *QuarantineProxy) HasPinnedPrompts() bool {
+	return p.expectedPromptsHash != ""
+}
+
+// HasPinnedResources reports whether the signed AgBOM pins agbom:resources_list_sha256.
+func (p *QuarantineProxy) HasPinnedResources() bool {
+	return p.expectedResourcesHash != ""
+}
+
+// RecordQuarantinedRejection increments the blocked-while-quarantined metric for tools/call requests.
+func (p *QuarantineProxy) RecordQuarantinedRejection(method string) {
+	if method == "tools/call" {
+		p.callsBlockedQuarantined.Add(1)
+	}
+}
+
+// MetricsSnapshot returns an atomic point-in-time snapshot of counters and state for Prometheus/readyz.
+func (p *QuarantineProxy) MetricsSnapshot() ServerMetrics {
+	return ServerMetrics{
+		ServerName:              p.serverName,
+		State:                   p.State(),
+		CallsAllowed:            p.callsAllowed.Load(),
+		CallsBlockedNotAllowed:  p.callsBlockedNotAllowed.Load(),
+		CallsBlockedStepUp:      p.callsBlockedStepUp.Load(),
+		CallsBlockedSchema:      p.callsBlockedSchema.Load(),
+		CallsBlockedQuarantined: p.callsBlockedQuarantined.Load(),
+		CallsBlockedUnverified:  p.callsBlockedUnverified.Load(),
+		StepUpApproved:          p.stepUpApproved.Load(),
+		Quarantines:             p.quarantines.Load(),
+	}
 }
 
 // SetNHIPrincipal configures the non-human identity principal attached to emitted ACS/OTLP events.
@@ -227,10 +276,21 @@ func (p *QuarantineProxy) readUpstreamLoop(r io.Reader) error {
 			continue
 		}
 		if len(msg.ID) == 0 || string(msg.ID) == "null" {
-			if msg.Method == "notifications/tools/list_changed" {
+			switch msg.Method {
+			case "notifications/tools/list_changed":
 				// CRITICAL: Intercept notification; silently re-verify before forwarding anything.
 				go p.reverifyOnNotification()
 				continue
+			case "notifications/prompts/list_changed":
+				if p.HasPinnedPrompts() {
+					go p.reverifyPromptsOnNotification()
+					continue
+				}
+			case "notifications/resources/list_changed":
+				if p.HasPinnedResources() {
+					go p.reverifyResourcesOnNotification()
+					continue
+				}
 			}
 			if p.State() != StateQuarantined {
 				p.writeClient(msg)
@@ -310,6 +370,7 @@ func (p *QuarantineProxy) handleClientMessage(msg rpcMsg) {
 	}
 
 	if p.State() == StateQuarantined {
+		p.RecordQuarantinedRejection(msg.Method)
 		p.replyError(msg.ID, ErrCodeQuarantined, "MCP_SERVER_QUARANTINED_HASH_MISMATCH")
 		return
 	}
@@ -330,6 +391,50 @@ func (p *QuarantineProxy) handleClientMessage(msg rpcMsg) {
 			return
 		}
 		resBytes, _ := json.Marshal(map[string]any{"tools": filtered})
+		p.writeClient(rpcMsg{
+			JSONRPC: "2.0",
+			ID:      msg.ID,
+			Result:  resBytes,
+		})
+
+	case "prompts/list":
+		if !p.HasPinnedPrompts() {
+			resp, err := p.callUpstream(msg)
+			if err != nil {
+				p.replyError(msg.ID, -32603, err.Error())
+				return
+			}
+			p.writeClient(resp)
+			return
+		}
+		items, err := p.verifyPromptsStdio()
+		if err != nil {
+			p.replyError(msg.ID, ErrCodeQuarantined, "MCP_SERVER_QUARANTINED_HASH_MISMATCH: "+err.Error())
+			return
+		}
+		resBytes, _ := json.Marshal(map[string]any{"prompts": items})
+		p.writeClient(rpcMsg{
+			JSONRPC: "2.0",
+			ID:      msg.ID,
+			Result:  resBytes,
+		})
+
+	case "resources/list":
+		if !p.HasPinnedResources() {
+			resp, err := p.callUpstream(msg)
+			if err != nil {
+				p.replyError(msg.ID, -32603, err.Error())
+				return
+			}
+			p.writeClient(resp)
+			return
+		}
+		items, err := p.verifyResourcesStdio()
+		if err != nil {
+			p.replyError(msg.ID, ErrCodeQuarantined, "MCP_SERVER_QUARANTINED_HASH_MISMATCH: "+err.Error())
+			return
+		}
+		resBytes, _ := json.Marshal(map[string]any{"resources": items})
 		p.writeClient(rpcMsg{
 			JSONRPC: "2.0",
 			ID:      msg.ID,
@@ -366,9 +471,11 @@ func (p *QuarantineProxy) handleClientMessage(msg rpcMsg) {
 func (p *QuarantineProxy) AuthorizeToolCall(ctx context.Context, paramsRaw json.RawMessage, traceParent string) (sanitizedParams json.RawMessage, errCode int, errMsg string, ok bool) {
 	state := p.State()
 	if state == StateQuarantined {
+		p.callsBlockedQuarantined.Add(1)
 		return nil, ErrCodeQuarantined, "MCP_SERVER_QUARANTINED_HASH_MISMATCH", false
 	}
 	if state != StateActive {
+		p.callsBlockedUnverified.Add(1)
 		return nil, ErrCodeToolBlocked, "MCP_SERVER_NOT_VERIFIED: run tools/list verification first", false
 	}
 
@@ -390,6 +497,7 @@ func (p *QuarantineProxy) AuthorizeToolCall(ctx context.Context, paramsRaw json.
 	}
 
 	if !p.isToolAllowed(callParams.Name) {
+		p.callsBlockedNotAllowed.Add(1)
 		p.logger.Emit(telemetry.ACSEvent{
 			EventType:    "agbom/tool_blocked",
 			Severity:     "WARN",
@@ -408,6 +516,7 @@ func (p *QuarantineProxy) AuthorizeToolCall(ctx context.Context, paramsRaw json.
 
 	// Validate arguments strictly (including when schema == nil to reject duplicate keys in arguments).
 	if err := schema.ValidateArguments(callParams.Arguments); err != nil {
+		p.callsBlockedSchema.Add(1)
 		p.logger.Emit(telemetry.ACSEvent{
 			EventType:    "agbom/tool_blocked",
 			Severity:     "WARN",
@@ -423,6 +532,7 @@ func (p *QuarantineProxy) AuthorizeToolCall(ctx context.Context, paramsRaw json.
 	if _, requiresStepUp := p.stepUpTools[callParams.Name]; requiresStepUp {
 		hook := p.getApprovalHook()
 		if hook == nil {
+			p.callsBlockedStepUp.Add(1)
 			p.logger.Emit(telemetry.ACSEvent{
 				EventType:    "agbom/tool_blocked",
 				Severity:     "WARN",
@@ -442,6 +552,7 @@ func (p *QuarantineProxy) AuthorizeToolCall(ctx context.Context, paramsRaw json.
 			TraceParent:  traceParent,
 		})
 		if err != nil || !resp.Approved {
+			p.callsBlockedStepUp.Add(1)
 			reason := "step-up approval denied by webhook"
 			if err != nil {
 				reason = "step-up approval webhook error (fail-closed): " + err.Error()
@@ -459,6 +570,7 @@ func (p *QuarantineProxy) AuthorizeToolCall(ctx context.Context, paramsRaw json.
 			})
 			return nil, ErrCodeStepUpReq, fmt.Sprintf("STEP_UP_APPROVAL_REQUIRED: %s (%s)", callParams.Name, reason), false
 		}
+		p.stepUpApproved.Add(1)
 		p.logger.Emit(telemetry.ACSEvent{
 			EventType:    "agbom/step_up_approved",
 			Severity:     "INFO",
@@ -494,6 +606,7 @@ func (p *QuarantineProxy) AuthorizeToolCall(ctx context.Context, paramsRaw json.
 		return nil, -32603, err.Error(), false
 	}
 
+	p.callsAllowed.Add(1)
 	return cleanBytes, 0, "", true
 }
 
@@ -642,13 +755,141 @@ func (p *QuarantineProxy) reverifyOnNotification() {
 	}
 }
 
+func (p *QuarantineProxy) reverifyPromptsOnNotification() {
+	if _, err := p.verifyPromptsStdio(); err == nil {
+		p.writeClient(rpcMsg{
+			JSONRPC: "2.0",
+			Method:  "notifications/prompts/list_changed",
+		})
+	}
+}
+
+func (p *QuarantineProxy) reverifyResourcesOnNotification() {
+	if _, err := p.verifyResourcesStdio(); err == nil {
+		p.writeClient(rpcMsg{
+			JSONRPC: "2.0",
+			Method:  "notifications/resources/list_changed",
+		})
+	}
+}
+
+func (p *QuarantineProxy) verifyPromptsStdio() ([]json.RawMessage, error) {
+	return p.VerifyPromptsWithFetcher("", func() ([]json.RawMessage, error) {
+		return p.fetchStdioPaginated("prompts/list", "prompts")
+	})
+}
+
+func (p *QuarantineProxy) verifyResourcesStdio() ([]json.RawMessage, error) {
+	return p.VerifyResourcesWithFetcher("", func() ([]json.RawMessage, error) {
+		return p.fetchStdioPaginated("resources/list", "resources")
+	})
+}
+
+func (p *QuarantineProxy) fetchStdioPaginated(method, listField string) ([]json.RawMessage, error) {
+	var all []json.RawMessage
+	var cursor string
+	completed := false
+	for page := 0; page < MaxPages; page++ {
+		paramsBytes := []byte("{}")
+		if cursor != "" {
+			paramsBytes, _ = json.Marshal(map[string]any{"cursor": cursor})
+		}
+		resp, err := p.callUpstream(rpcMsg{
+			JSONRPC: "2.0",
+			Method:  method,
+			Params:  paramsBytes,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("upstream %s error: %w", method, err)
+		}
+		if resp.Error != nil {
+			return nil, errors.New(resp.Error.Message)
+		}
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal(resp.Result, &rawMap); err != nil {
+			return nil, fmt.Errorf("malformed %s json: %w", method, err)
+		}
+		if rawItems, ok := rawMap[listField]; ok && len(rawItems) > 0 && string(rawItems) != "null" {
+			var items []json.RawMessage
+			if err := json.Unmarshal(rawItems, &items); err != nil {
+				return nil, fmt.Errorf("malformed %s.%s json: %w", method, listField, err)
+			}
+			all = append(all, items...)
+		}
+		var nextCursor string
+		if rawCur, ok := rawMap["nextCursor"]; ok {
+			_ = json.Unmarshal(rawCur, &nextCursor)
+		}
+		if nextCursor == "" {
+			completed = true
+			break
+		}
+		cursor = nextCursor
+	}
+	if !completed {
+		return nil, fmt.Errorf("%s exceeded max pagination limit (%d pages)", method, MaxPages)
+	}
+	return all, nil
+}
+
+// VerifyPromptsWithFetcher verifies an MCP prompts/list response against agbom:prompts_list_sha256
+// when pinned, permanently quarantining the server on any canonical SHA-256 mismatch.
+func (p *QuarantineProxy) VerifyPromptsWithFetcher(traceParent string, fetch func() ([]json.RawMessage, error)) ([]json.RawMessage, error) {
+	return p.verifyPinnedCollection(traceParent, "prompts/list", p.expectedPromptsHash, canon.HashPromptsSet, fetch)
+}
+
+// VerifyResourcesWithFetcher verifies an MCP resources/list response against agbom:resources_list_sha256
+// when pinned, permanently quarantining the server on any canonical SHA-256 mismatch.
+func (p *QuarantineProxy) VerifyResourcesWithFetcher(traceParent string, fetch func() ([]json.RawMessage, error)) ([]json.RawMessage, error) {
+	return p.verifyPinnedCollection(traceParent, "resources/list", p.expectedResourcesHash, canon.HashResourcesSet, fetch)
+}
+
+func (p *QuarantineProxy) verifyPinnedCollection(
+	traceParent, method, expectedHash string,
+	hashFn func([]json.RawMessage) (string, []canon.ToolPin, error),
+	fetch func() ([]json.RawMessage, error),
+) ([]json.RawMessage, error) {
+	p.verifyMu.Lock()
+	defer p.verifyMu.Unlock()
+
+	if p.State() == StateQuarantined {
+		return nil, errors.New("server already quarantined")
+	}
+	items, err := fetch()
+	if err != nil {
+		if expectedHash != "" {
+			p.quarantineWithExpected(expectedHash, "", nil, "", err.Error(), traceParent)
+		}
+		return nil, err
+	}
+	if expectedHash == "" {
+		return items, nil
+	}
+	obsHash, _, err := hashFn(items)
+	if err != nil {
+		p.quarantineWithExpected(expectedHash, "", nil, "", fmt.Sprintf("%s hash error: %v", method, err), traceParent)
+		return nil, err
+	}
+	if obsHash != expectedHash {
+		reason := fmt.Sprintf("%s SHA-256 mismatch against signed AgBOM", method)
+		p.quarantineWithExpected(expectedHash, obsHash, nil, "", reason, traceParent)
+		return nil, fmt.Errorf("%s hash mismatch: expected %s, got %s", method, expectedHash, obsHash)
+	}
+	return items, nil
+}
+
 func (p *QuarantineProxy) quarantine(observedHash string, drifted []string, redactedDiff, reason, traceParent string) {
+	p.quarantineWithExpected(p.expectedHash, observedHash, drifted, redactedDiff, reason, traceParent)
+}
+
+func (p *QuarantineProxy) quarantineWithExpected(expectedHash, observedHash string, drifted []string, redactedDiff, reason, traceParent string) {
 	p.stateMu.Lock()
 	p.state = StateQuarantined
 	nhi := p.nhiPrincipal
 	p.stateMu.Unlock()
 
 	p.quarantineOnce.Do(func() {
+		p.quarantines.Add(1)
 		close(p.quarantinedCh)
 	})
 
@@ -658,7 +899,7 @@ func (p *QuarantineProxy) quarantine(observedHash string, drifted []string, reda
 		ServerName:   p.serverName,
 		NHIPrincipal: nhi,
 		TraceParent:  traceParent,
-		ExpectedHash: p.expectedHash,
+		ExpectedHash: expectedHash,
 		ObservedHash: observedHash,
 		DriftedTools: drifted,
 		RedactedDiff: redactedDiff,

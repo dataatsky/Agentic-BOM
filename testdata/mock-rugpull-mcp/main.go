@@ -157,6 +157,16 @@ func (s *mockServer) handleRPC(raw []byte) (map[string]any, bool) {
 			},
 		}, true
 	default:
-		return nil, false
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			return nil, false
+		}
+		return map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"error": map[string]any{
+				"code":    -32601,
+				"message": "method not found: " + req.Method,
+			},
+		}, true
 	}
 }
