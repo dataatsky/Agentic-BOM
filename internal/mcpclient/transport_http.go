@@ -141,6 +141,16 @@ func ResolveOBOToken(ctx context.Context, cfg HTTPConfig) (string, error) {
 // FetchToolsHTTP connects to a Streamable HTTP MCP server, completes initialize,
 // and retrieves all pages of tools/list (supporting both JSON and SSE responses).
 func FetchToolsHTTP(ctx context.Context, cfg HTTPConfig) ([]json.RawMessage, error) {
+	snap, err := FetchSnapshotHTTP(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return snap.Tools, nil
+}
+
+// FetchSnapshotHTTP connects to a Streamable HTTP MCP server, completes initialize,
+// and retrieves tools/list plus optional prompts/list and resources/list when advertised.
+func FetchSnapshotHTTP(ctx context.Context, cfg HTTPConfig) (*ServerSnapshot, error) {
 	client, err := BuildHTTPClient(cfg)
 	if err != nil {
 		return nil, err
@@ -190,7 +200,7 @@ func FetchToolsHTTP(ctx context.Context, cfg HTTPConfig) ([]json.RawMessage, err
 	}
 
 	// 1. initialize
-	if _, err := postRPC(rpcRequest{
+	initResp, err := postRPC(rpcRequest{
 		JSONRPC: "2.0",
 		ID:      1,
 		Method:  "initialize",
@@ -199,44 +209,81 @@ func FetchToolsHTTP(ctx context.Context, cfg HTTPConfig) ([]json.RawMessage, err
 			"capabilities":    map[string]any{},
 			"clientInfo":      map[string]any{"name": "agbom-gate-scanner", "version": "0.2.0"},
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, fmt.Errorf("initialize failed: %w", err)
+	}
+	var initCaps initCapabilitiesResult
+	_ = json.Unmarshal(initResp.Result, &initCaps)
+
+	reqID := 2
+	fetchPaginated := func(method, listField string) ([]json.RawMessage, error) {
+		var all []json.RawMessage
+		var cursor string
+		for page := 0; page < MaxPaginationPages; page++ {
+			params := map[string]any{}
+			if cursor != "" {
+				params["cursor"] = cursor
+			}
+			resp, err := postRPC(rpcRequest{
+				JSONRPC: "2.0",
+				ID:      reqID,
+				Method:  method,
+				Params:  params,
+			})
+			reqID++
+			if err != nil {
+				return nil, fmt.Errorf("%s page %d failed: %w", method, page, err)
+			}
+			var rawMap map[string]json.RawMessage
+			if err := json.Unmarshal(resp.Result, &rawMap); err != nil {
+				return nil, fmt.Errorf("decode %s result: %w", method, err)
+			}
+			if rawItems, ok := rawMap[listField]; ok && len(rawItems) > 0 && string(rawItems) != "null" {
+				var items []json.RawMessage
+				if err := json.Unmarshal(rawItems, &items); err != nil {
+					return nil, fmt.Errorf("decode %s.%s: %w", method, listField, err)
+				}
+				all = append(all, items...)
+			}
+			var nextCursor string
+			if rawCur, ok := rawMap["nextCursor"]; ok {
+				_ = json.Unmarshal(rawCur, &nextCursor)
+			}
+			if nextCursor == "" {
+				return all, nil
+			}
+			cursor = nextCursor
+		}
+		return nil, fmt.Errorf("%s exceeded max pagination limit (%d pages)", method, MaxPaginationPages)
 	}
 
 	// 2. paginated tools/list
-	var allTools []json.RawMessage
-	var cursor string
-	reqID := 2
-	for page := 0; page < MaxPaginationPages; page++ {
-		params := map[string]any{}
-		if cursor != "" {
-			params["cursor"] = cursor
-		}
-		resp, err := postRPC(rpcRequest{
-			JSONRPC: "2.0",
-			ID:      reqID,
-			Method:  "tools/list",
-			Params:  params,
-		})
-		reqID++
-		if err != nil {
-			return nil, fmt.Errorf("tools/list page %d failed: %w", page, err)
-		}
-
-		var listRes struct {
-			Tools      []json.RawMessage `json:"tools"`
-			NextCursor string            `json:"nextCursor"`
-		}
-		if err := json.Unmarshal(resp.Result, &listRes); err != nil {
-			return nil, fmt.Errorf("decode tools/list result: %w", err)
-		}
-		allTools = append(allTools, listRes.Tools...)
-		if listRes.NextCursor == "" {
-			return allTools, nil
-		}
-		cursor = listRes.NextCursor
+	tools, err := fetchPaginated("tools/list", "tools")
+	if err != nil {
+		return nil, err
 	}
-	return nil, errors.New("tools/list exceeded max pagination limit (50 pages)")
+	snap := &ServerSnapshot{Tools: tools}
+
+	// 3. optional prompts/list
+	if hasCapability(initCaps.Capabilities.Prompts) {
+		prompts, err := fetchPaginated("prompts/list", "prompts")
+		if err != nil && !isMethodNotFound(err) {
+			return nil, err
+		}
+		snap.Prompts = prompts
+	}
+
+	// 4. optional resources/list
+	if hasCapability(initCaps.Capabilities.Resources) {
+		resources, err := fetchPaginated("resources/list", "resources")
+		if err != nil && !isMethodNotFound(err) {
+			return nil, err
+		}
+		snap.Resources = resources
+	}
+
+	return snap, nil
 }
 
 // ReadJSONRPCResponse extracts a JSON-RPC response from either application/json or text/event-stream.
@@ -254,7 +301,7 @@ func ReadJSONRPCResponse(resp *http.Response) (*rpcResponse, error) {
 		return nil, fmt.Errorf("decode json-rpc response: %w", err)
 	}
 	if rpcResp.Error != nil {
-		return nil, fmt.Errorf("mcp rpc error %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
+		return nil, rpcResp.Error
 	}
 	return &rpcResp, nil
 }
@@ -278,7 +325,7 @@ func readJSONRPCFromSSE(r io.Reader) (*rpcResponse, error) {
 			return nil, false, nil
 		}
 		if rpcResp.Error != nil {
-			return nil, true, fmt.Errorf("mcp rpc error %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
+			return nil, true, rpcResp.Error
 		}
 		return &rpcResp, true, nil
 	}

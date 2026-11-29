@@ -218,7 +218,9 @@ Included in [`.github/workflows/agbom-diff.yml`](.github/workflows/agbom-diff.ym
 - **Ready-to-Use Deployment Templates (`examples/`):**
   - [`examples/Dockerfile`](examples/Dockerfile) — multi-stage static Go build on `gcr.io/distroless/static-debian12:nonroot`.
   - [`examples/routes.json`](examples/routes.json) — multi-server gateway route manifest with per-route mTLS & brokered OBO configuration.
-  - [`examples/k8s-sidecar-and-gateway.yaml`](examples/k8s-sidecar-and-gateway.yaml) — Kubernetes Pod Sidecar, Central MCP Gateway `Deployment` + `Service`, and hourly `agbom-gate reconcile` `CronJob`.
+  - [`examples/k8s-sidecar-and-gateway.yaml`](examples/k8s-sidecar-and-gateway.yaml) — Kubernetes Pod Sidecar, Central MCP Gateway (`Deployment` + `Service` with `/healthz`, `/readyz`, `/metrics`), and hourly `agbom-gate reconcile` `CronJob`.
+  - [`examples/demo-rugpull.sh`](examples/demo-rugpull.sh) — one-command local enterprise demo (HTTP Gateway, `/healthz`, `/readyz`, Prometheus `/metrics`, live rug-pull quarantine, DFIR log, and `reconcile`).
+  - [`examples/docker-compose.yml`](examples/docker-compose.yml) — containerized local sandbox template.
 
 ---
 

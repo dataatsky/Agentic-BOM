@@ -290,3 +290,46 @@ func TestDuplicateJSONKeysRejected(t *testing.T) {
 		t.Fatal("expected JCS to reject nested duplicate object key")
 	}
 }
+
+func TestHashPromptsAndResourcesSets(t *testing.T) {
+	p1 := []json.RawMessage{
+		json.RawMessage(`{"description":"Incident triage","name":"triage_prompt"}`),
+	}
+	p2 := []json.RawMessage{
+		json.RawMessage(`{"name":"triage_prompt","description":"Incident triage"}`),
+	}
+	h1, pins1, err := HashPromptsSet(p1)
+	if err != nil {
+		t.Fatalf("HashPromptsSet p1: %v", err)
+	}
+	h2, _, err := HashPromptsSet(p2)
+	if err != nil {
+		t.Fatalf("HashPromptsSet p2: %v", err)
+	}
+	if h1 != h2 || len(pins1) != 1 || pins1[0].Name != "triage_prompt" {
+		t.Fatalf("expected identical prompt hash, got %s vs %s (%+v)", h1, h2, pins1)
+	}
+
+	// Duplicate prompt name must fail closed.
+	if _, _, err := HashPromptsSet([]json.RawMessage{p1[0], p2[0]}); err == nil {
+		t.Fatal("expected duplicate prompt name to fail")
+	}
+
+	r1 := []json.RawMessage{
+		json.RawMessage(`{"mimeType":"text/markdown","uri":"file:///playbooks/ir.md","name":"ir"}`),
+	}
+	r2 := []json.RawMessage{
+		json.RawMessage(`{"name":"ir","uri":"file:///playbooks/ir.md","mimeType":"text/markdown"}`),
+	}
+	rh1, rpins, err := HashResourcesSet(r1)
+	if err != nil {
+		t.Fatalf("HashResourcesSet r1: %v", err)
+	}
+	rh2, _, err := HashResourcesSet(r2)
+	if err != nil {
+		t.Fatalf("HashResourcesSet r2: %v", err)
+	}
+	if rh1 != rh2 || len(rpins) != 1 || rpins[0].Name != "file:///playbooks/ir.md" {
+		t.Fatalf("expected identical resource hash, got %s vs %s (%+v)", rh1, rh2, rpins)
+	}
+}

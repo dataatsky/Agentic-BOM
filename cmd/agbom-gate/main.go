@@ -1,18 +1,25 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/secops/agbom-gate/internal/bom"
@@ -56,13 +63,14 @@ Usage:
                        [--prompt-files "p1.md,p2.md"] [--a2a-pub-key <key>] [--require-signed-a2a=true]
                        [--tls-cert <crt> --tls-key <key> --tls-ca <ca>] [--obo-token-env <VAR> | --obo-token-cmd "..."]
                        [--nhi-principal <spiffe://...>] [--owner <email>]
-                       [--sign-key <key>] --out agbom.json [--sig-out agbom.dsse.sig]
+                       [--sign-key <key> | --sign-cmd "..." [--sign-key-id <id>]] --out agbom.json [--sig-out agbom.dsse.sig]
   agbom-gate diff      --base <base-agbom.json> --head <head-agbom.json>
   agbom-gate reconcile --agbom <agbom.json> [--sig <agbom.dsse.sig> --pub-key <agbom.pub>] --telemetry <path[,path2]>
   agbom-gate proxy     --agbom <agbom.json> --sig <agbom.dsse.sig> --pub-key <agbom.pub>
                        (--server-name <name> --cmd <binary> [--args "..."] |
                         --server-name <name> --listen <addr> --upstream-url <https://...> |
-                        --listen <addr> --routes "srv1=https://...,srv2=https://...")
+                        --listen <addr> (--routes "srv1=https://..." | --routes-file routes.json))
+                       [--server-tls-cert <crt> --server-tls-key <key> [--server-tls-client-ca <ca>]]
                        [--approval-webhook <https://...>] [--tls-cert <crt> --tls-key <key> --tls-ca <ca>]
                        [--obo-token-env <VAR> | --obo-token-cmd "..."]
                        [--telemetry-log <path>] [--otlp-endpoint <http://collector:4318>]
@@ -113,12 +121,17 @@ func runScan(args []string) {
 	oboTokenEnv := fs.String("obo-token-env", "", "Environment variable name containing externally brokered OBO token")
 	oboTokenCmd := fs.String("obo-token-cmd", "", "Command that prints a short-lived brokered OBO token to stdout")
 	allowInsecureLocalhost := fs.Bool("allow-insecure-localhost", false, "Allow http:// endpoints strictly on localhost/127.0.0.1/::1")
-	signKeyPath := fs.String("sign-key", "", "Optional Ed25519 private key to sign DSSE envelope")
+	signKeyPath := fs.String("sign-key", "", "Optional Ed25519 private key file to sign DSSE envelope")
+	signCmd := fs.String("sign-cmd", "", "Optional external KMS/Vault/Cosign signing command (receives DSSEv1 PAE on stdin, prints raw or base64 signature on stdout)")
+	signKeyID := fs.String("sign-key-id", "", "Optional DSSE keyid recorded with --sign-cmd (e.g. AWS/GCP KMS key ARN or OIDC issuer)")
 	outPath := fs.String("out", "agbom.json", "Output CycloneDX 1.6 AgBOM file")
 	sigOutPath := fs.String("sig-out", "agbom.dsse.sig", "Output DSSE signature envelope file")
 	failOnLint := fs.Bool("fail-on-lint", true, "Fail scan if CRITICAL lint findings are detected")
 	_ = fs.Parse(args)
 
+	if *signKeyPath != "" && *signCmd != "" {
+		fatal("specify only one of --sign-key or --sign-cmd")
+	}
 	if *cmdBin == "" && *endpointURL == "" && *repoDir == "" {
 		fatal("one of --cmd, --url, or --repo is required")
 	}
@@ -140,7 +153,7 @@ func runScan(args []string) {
 
 	// 1. Direct live MCP scan (stdio or Streamable HTTP)
 	if *cmdBin != "" || *endpointURL != "" {
-		var rawTools []json.RawMessage
+		var snap *mcpclient.ServerSnapshot
 		var err error
 		transport := "stdio"
 		if *endpointURL != "" {
@@ -150,17 +163,18 @@ func runScan(args []string) {
 			}
 			cfg := baseHTTPCfg
 			cfg.EndpointURL = *endpointURL
-			rawTools, err = mcpclient.FetchToolsHTTP(context.Background(), cfg)
+			snap, err = mcpclient.FetchSnapshotHTTP(context.Background(), cfg)
 		} else {
 			splitArgs, splitErr := mcpclient.SplitCommandArgs(*cmdArgs)
 			if splitErr != nil {
 				fatal("parse --args: %v", splitErr)
 			}
-			rawTools, err = mcpclient.FetchToolsStdio(*cmdBin, splitArgs)
+			snap, err = mcpclient.FetchSnapshotStdio(*cmdBin, splitArgs)
 		}
 		if err != nil {
-			fatal("scan tools/list failed: %v", err)
+			fatal("scan MCP server failed: %v", err)
 		}
+		rawTools := snap.Tools
 
 		findings, err := canon.LintToolSet(rawTools)
 		if err != nil {
@@ -189,6 +203,20 @@ func runScan(args []string) {
 			{Name: bom.PropStepUpTools, Value: *stepUpTools},
 			{Name: bom.PropToolsListSHA256, Value: compHash},
 			{Name: bom.PropToolPinsJSON, Value: string(pinsJSON)},
+		}
+		if len(snap.Prompts) > 0 {
+			pHash, _, err := canon.HashPromptsSet(snap.Prompts)
+			if err != nil {
+				fatal("canonical prompt hashing failed: %v", err)
+			}
+			props = append(props, bom.Property{Name: bom.PropPromptsListSHA256, Value: pHash})
+		}
+		if len(snap.Resources) > 0 {
+			rHash, _, err := canon.HashResourcesSet(snap.Resources)
+			if err != nil {
+				fatal("canonical resource hashing failed: %v", err)
+			}
+			props = append(props, bom.Property{Name: bom.PropResourcesListSHA256, Value: rHash})
 		}
 		if *endpointURL != "" {
 			props = append(props, bom.Property{Name: bom.PropEndpoint, Value: *endpointURL})
@@ -239,28 +267,28 @@ func runScan(args []string) {
 
 		// Optional live probing of discovered MCP targets with cross-server tool shadowing lint.
 		if *probeDiscovered && len(report.MCPTargets) > 0 {
-			probedTools := make(map[string][]json.RawMessage, len(report.MCPTargets))
+			probedSnaps := make(map[string]*mcpclient.ServerSnapshot, len(report.MCPTargets))
 			var allPeerNames []string
 			for _, target := range report.MCPTargets {
 				if _, alreadyScanned := directScannedServices[target.Name]; alreadyScanned {
 					continue
 				}
-				var rawTools []json.RawMessage
+				var snap *mcpclient.ServerSnapshot
 				var err error
 				if target.Transport == "streamable-http" && target.URL != "" {
 					cfg := baseHTTPCfg
 					cfg.EndpointURL = target.URL
-					rawTools, err = mcpclient.FetchToolsHTTP(context.Background(), cfg)
+					snap, err = mcpclient.FetchSnapshotHTTP(context.Background(), cfg)
 				} else if target.Command != "" {
-					rawTools, err = mcpclient.FetchToolsStdio(target.Command, target.Args)
+					snap, err = mcpclient.FetchSnapshotStdio(target.Command, target.Args)
 				} else {
 					continue
 				}
 				if err != nil {
 					fatal("probe discovered MCP server %q failed: %v", target.Name, err)
 				}
-				probedTools[target.Name] = rawTools
-				for _, rt := range rawTools {
+				probedSnaps[target.Name] = snap
+				for _, rt := range snap.Tools {
 					var env struct {
 						Name string `json:"name"`
 					}
@@ -275,10 +303,11 @@ func runScan(args []string) {
 				if c.Type != "service" {
 					continue
 				}
-				rawTools, ok := probedTools[c.Name]
+				snap, ok := probedSnaps[c.Name]
 				if !ok {
 					continue
 				}
+				rawTools := snap.Tools
 				findings, err := canon.LintToolSet(rawTools, allPeerNames...)
 				if err != nil {
 					fatal("lint probed server %q: %v", c.Name, err)
@@ -309,6 +338,20 @@ func runScan(args []string) {
 				}
 				c.SetProperty(bom.PropToolsListSHA256, compHash)
 				c.SetProperty(bom.PropToolPinsJSON, string(pinsJSON))
+				if len(snap.Prompts) > 0 {
+					pHash, _, err := canon.HashPromptsSet(snap.Prompts)
+					if err != nil {
+						fatal("hash probed prompts for %q: %v", c.Name, err)
+					}
+					c.SetProperty(bom.PropPromptsListSHA256, pHash)
+				}
+				if len(snap.Resources) > 0 {
+					rHash, _, err := canon.HashResourcesSet(snap.Resources)
+					if err != nil {
+						fatal("hash probed resources for %q: %v", c.Name, err)
+					}
+					c.SetProperty(bom.PropResourcesListSHA256, rHash)
+				}
 				totalTools += len(pins)
 				compositeSummary = compHash
 			}
@@ -384,6 +427,16 @@ func runScan(args []string) {
 			fatal("write dsse sig: %v", err)
 		}
 		fmt.Printf("Signed DSSE envelope -> %s\n", *sigOutPath)
+	} else if strings.TrimSpace(*signCmd) != "" {
+		env, err := signWithExternalCommand(context.Background(), *signCmd, *signKeyID, bom.PayloadTypeCycloneDX, docBytes)
+		if err != nil {
+			fatal("external sign-cmd failed: %v", err)
+		}
+		envBytes, _ := bom.MarshalEnvelope(env)
+		if err := os.WriteFile(*sigOutPath, envBytes, 0644); err != nil {
+			fatal("write dsse sig: %v", err)
+		}
+		fmt.Printf("Signed DSSE envelope via external signer (%s) -> %s\n", env.Signatures[0].KeyID, *sigOutPath)
 	}
 }
 
@@ -466,6 +519,9 @@ func runProxy(args []string) {
 	upstreamURL := fs.String("upstream-url", "", "Upstream Streamable HTTP MCP endpoint URL (single-server HTTP mode)")
 	routesSpec := fs.String("routes", "", "Comma-separated multi-server gateway routes: name1=https://...,name2=https://...")
 	routesFile := fs.String("routes-file", "", "Optional JSON file defining multi-server gateway routes with per-route TLS/OBO overrides")
+	serverTLSCert := fs.String("server-tls-cert", "", "Optional inbound HTTPS server certificate PEM path for --listen")
+	serverTLSKey := fs.String("server-tls-key", "", "Optional inbound HTTPS server private key PEM path for --listen")
+	serverTLSClientCA := fs.String("server-tls-client-ca", "", "Optional client CA bundle PEM path to require inbound mTLS on --listen")
 	approvalWebhook := fs.String("approval-webhook", "", "Optional HTTPS/HTTP webhook URL for HITL step-up approval callbacks")
 	tlsCert := fs.String("tls-cert", "", "Client mTLS certificate PEM path for upstream HTTPS")
 	tlsKey := fs.String("tls-key", "", "Client mTLS private key PEM path for upstream HTTPS")
@@ -550,9 +606,16 @@ func runProxy(args []string) {
 		if err != nil {
 			fatal("init http gateway: %v", err)
 		}
-		fmt.Fprintf(os.Stderr, "agbom-gate multi-server HTTP gateway listening on %s (%d routes)\n", *listenAddr, len(routes))
-		srv := newHardenedHTTPServer(*listenAddr, gw)
-		if err := srv.ListenAndServe(); err != nil {
+		srv, useTLS, err := buildHardenedHTTPServer(*listenAddr, gw, *serverTLSCert, *serverTLSKey, *serverTLSClientCA)
+		if err != nil {
+			fatal("configure http gateway tls: %v", err)
+		}
+		scheme := "http"
+		if useTLS {
+			scheme = "https"
+		}
+		fmt.Fprintf(os.Stderr, "agbom-gate multi-server HTTP gateway listening on %s://%s (%d routes)\n", scheme, *listenAddr, len(routes))
+		if err := serveHTTPGracefully(srv, useTLS); err != nil {
 			fatal("http gateway error: %v", err)
 		}
 		return
@@ -574,12 +637,16 @@ func runProxy(args []string) {
 		if approvalHook != nil {
 			hp.SetApprovalHook(approvalHook)
 		}
-		mux := http.NewServeMux()
-		mux.Handle("/mcp", hp)
-		mux.Handle("/", hp)
-		fmt.Fprintf(os.Stderr, "agbom-gate HTTP quarantine proxy listening on %s -> %s (server=%s)\n", *listenAddr, *upstreamURL, *serverName)
-		srv := newHardenedHTTPServer(*listenAddr, mux)
-		if err := srv.ListenAndServe(); err != nil {
+		srv, useTLS, err := buildHardenedHTTPServer(*listenAddr, hp.Handler(), *serverTLSCert, *serverTLSKey, *serverTLSClientCA)
+		if err != nil {
+			fatal("configure http proxy tls: %v", err)
+		}
+		scheme := "http"
+		if useTLS {
+			scheme = "https"
+		}
+		fmt.Fprintf(os.Stderr, "agbom-gate HTTP quarantine proxy listening on %s://%s -> %s (server=%s)\n", scheme, *listenAddr, *upstreamURL, *serverName)
+		if err := serveHTTPGracefully(srv, useTLS); err != nil {
 			fatal("http proxy server error: %v", err)
 		}
 		return
@@ -634,6 +701,104 @@ func newHardenedHTTPServer(addr string, handler http.Handler) *http.Server {
 	}
 }
 
+func buildHardenedHTTPServer(addr string, handler http.Handler, certPath, keyPath, clientCAPath string) (*http.Server, bool, error) {
+	srv := newHardenedHTTPServer(addr, handler)
+	if certPath == "" && keyPath == "" && clientCAPath == "" {
+		return srv, false, nil
+	}
+	if certPath == "" || keyPath == "" {
+		return nil, false, errors.New("both --server-tls-cert and --server-tls-key are required for inbound HTTPS")
+	}
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return nil, false, fmt.Errorf("load inbound server TLS keypair: %w", err)
+	}
+	tlsCfg := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
+	if clientCAPath != "" {
+		caPEM, err := os.ReadFile(clientCAPath)
+		if err != nil {
+			return nil, false, fmt.Errorf("read inbound client CA bundle: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, false, fmt.Errorf("parse inbound client CA bundle %q: no valid PEM certificates found", clientCAPath)
+		}
+		tlsCfg.ClientCAs = pool
+		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	srv.TLSConfig = tlsCfg
+	return srv, true, nil
+}
+
+func serveHTTPGracefully(srv *http.Server, useTLS bool) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		var err error
+		if useTLS {
+			// Certificates are already loaded in srv.TLSConfig.
+			err = srv.ListenAndServeTLS("", "")
+		} else {
+			err = srv.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		fmt.Fprintln(os.Stderr, "agbom-gate received shutdown signal, draining connections...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("graceful shutdown: %w", err)
+		}
+		return <-errCh
+	}
+}
+
+// signWithExternalCommand pipes DSSEv1 PAE bytes to an external KMS/Vault/Cosign signing command
+// and reads the raw or base64-encoded signature from stdout.
+func signWithExternalCommand(ctx context.Context, cmdLine, keyID, payloadType string, payload []byte) (*bom.DSSEEnvelope, error) {
+	parts, err := mcpclient.SplitCommandArgs(cmdLine)
+	if err != nil {
+		return nil, fmt.Errorf("parse --sign-cmd: %w", err)
+	}
+	if len(parts) == 0 {
+		return nil, errors.New("empty --sign-cmd")
+	}
+	return bom.SignPayloadWithFunc(payloadType, payload, keyID, func(paeBytes []byte) ([]byte, error) {
+		cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(cmdCtx, parts[0], parts[1:]...)
+		cmd.Stdin = bytes.NewReader(paeBytes)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("sign-cmd %q exited with error: %v (%s)", parts[0], err, strings.TrimSpace(stderr.String()))
+		}
+		out := bytes.TrimSpace(stdout.Bytes())
+		if len(out) == 0 {
+			return nil, errors.New("sign-cmd produced empty stdout")
+		}
+		// Accept standard base64 output (e.g. AWS KMS / GCP KMS / Vault / Cosign) or raw signature bytes.
+		if decoded, err := base64.StdEncoding.DecodeString(string(out)); err == nil && len(decoded) >= 32 {
+			return decoded, nil
+		}
+		return out, nil
+	})
+}
+
 func verifySignedBytes(agbomBytes []byte, sigPath, pubKeyPath string) {
 	sigBytes, err := os.ReadFile(sigPath)
 	if err != nil {
@@ -643,7 +808,7 @@ func verifySignedBytes(agbomBytes []byte, sigPath, pubKeyPath string) {
 	if err != nil {
 		fatal("read pub key: %v", err)
 	}
-	pubKeyBytes, err := bom.DecodeKey(pubRaw)
+	pubKey, err := bom.LoadVerifyPublicKey(pubRaw)
 	if err != nil {
 		fatal("decode pub key: %v", err)
 	}
@@ -651,7 +816,7 @@ func verifySignedBytes(agbomBytes []byte, sigPath, pubKeyPath string) {
 	if err := json.Unmarshal(sigBytes, &env); err != nil {
 		fatal("parse dsse envelope: %v", err)
 	}
-	if err := bom.VerifyEnvelope(&env, agbomBytes, ed25519.PublicKey(pubKeyBytes)); err != nil {
+	if err := bom.VerifyEnvelopeAnyKey(&env, agbomBytes, pubKey); err != nil {
 		fatal("FAIL-CLOSED BOOT ABORT: %v", err)
 	}
 }

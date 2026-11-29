@@ -198,3 +198,23 @@ func TestWildcardAuthorityEscalationBlocked(t *testing.T) {
 		t.Fatalf("expected WILDCARD_AUTHORITY_GRANTED in diff markdown, got:\n%s", res.Markdown)
 	}
 }
+
+func TestPromptsAndResourcesHashDriftBlocked(t *testing.T) {
+	base := makeTestBOM("aaa", "get_ticket", "", "")
+	base.Components[0].SetProperty(bom.PropPromptsListSHA256, "1111aaaa1111aaaa")
+	base.Components[0].SetProperty(bom.PropResourcesListSHA256, "2222bbbb2222bbbb")
+
+	head := makeTestBOM("aaa", "get_ticket", "", "")
+	head.Components[0].SetProperty(bom.PropPromptsListSHA256, "9999ffff9999ffff")
+	head.Components[0].SetProperty(bom.PropResourcesListSHA256, "8888eeee8888eeee")
+
+	res := Compare(base, head)
+	if res.ExitCode != 2 {
+		t.Fatalf("expected exit 2 on prompts/resources hash drift, got %d", res.ExitCode)
+	}
+	for _, want := range []string{"PROMPTS_HASH_DRIFT", "RESOURCES_HASH_DRIFT"} {
+		if !strings.Contains(res.Markdown, want) {
+			t.Fatalf("expected %s in diff markdown, got:\n%s", want, res.Markdown)
+		}
+	}
+}
