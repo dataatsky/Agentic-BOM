@@ -13,7 +13,7 @@
 <p>
   <a href="https://github.com/dataatsky/Agentic-BOM/actions/workflows/ci.yml"><img src="https://github.com/dataatsky/Agentic-BOM/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/dataatsky/Agentic-BOM/actions/workflows/security.yml"><img src="https://github.com/dataatsky/Agentic-BOM/actions/workflows/security.yml/badge.svg" alt="Security" /></a>
-  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.22%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.22+" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27+" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Dependencies-0%20External-10B981?style=flat-square" alt="Zero Dependencies" /></a>
   <a href="#-how-it-works"><img src="https://img.shields.io/badge/Standard-CycloneDX%201.6%20%7C%20OWASP%20AOS%20%26%20ACS-22D3EE?style=flat-square" alt="CycloneDX 1.6 and OWASP AOS/ACS" /></a>
   <a href="#-how-it-works"><img src="https://img.shields.io/badge/Signing-Ed25519%20%26%20ECDSA%20DSSE-6366F1?style=flat-square" alt="Ed25519 and ECDSA DSSE" /></a>
@@ -41,7 +41,7 @@ Modern AI agents don't just run static code — they dynamically discover **MCP 
 - 🔐 **Pin every capability at build time:** Canonicalizes raw MCP `tools/list`, `prompts/list`, and `resources/list` via **RFC 8785 JCS + SHA-256**, hashes system prompts, verifies A2A JWS cards, and seals everything inside a **CycloneDX 1.6 DSSE-signed AgBOM** (Ed25519 or KMS/Sigstore ECDSA).
 - 🛑 **Quarantine rug pulls in milliseconds:** Sits inline over `stdio`, Streamable HTTP + SSE, or as a multi-server Kubernetes gateway. The instant an upstream server mutates a tool — at boot or mid-session — `agbom-gate` isolates and **permanently quarantines it (`-32099`)** while keeping trusted peers online.
 - 🔍 **Gate authority drift in Pull Requests:** Posts an automatic Markdown **Authority Diff** on every PR and blocks merges (`exit 2`) whenever permissions expand, HITL gates disappear, or prompts drift.
-- 🪶 **Zero external dependencies:** Pure Go 1.22+ standard library. Builds offline in seconds into a tiny distroless non-root container (`~10 MB`).
+- 🪶 **Zero external dependencies:** Pure Go 1.27+ standard library. Builds offline in seconds into a tiny distroless non-root container (`~10 MB`).
 
 ---
 
@@ -135,7 +135,7 @@ Every upstream MCP server guarded by `agbom-gate proxy` runs in a strict fail-cl
 
 ## ⚡ Quickstart & Live Rug-Pull Quarantine Demo
 
-Requires only **Go 1.22+** (zero external dependencies; builds and tests completely offline).
+Requires only **Go 1.27+** (zero external dependencies; builds and tests completely offline).
 
 > **💡 Fastest way to see it in action (30 seconds):**
 > ```bash

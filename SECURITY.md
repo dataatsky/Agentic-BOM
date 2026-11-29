@@ -22,7 +22,7 @@ We aim to acknowledge reports within 48 hours and provide a remediation plan or 
 
 `agbom-gate` treats the following properties as strict security invariants; any bypass is considered a high or critical vulnerability:
 
-1. **Zero-Dependency Core:** Pure Go 1.22+ standard library only (`go.mod` carries no external runtime dependencies).
+1. **Zero-Dependency Core:** Pure Go 1.27+ standard library only (`go.mod` carries no external runtime dependencies).
 2. **RFC 8785 JCS & Strict JSON Parsing:** Raw MCP tool, prompt, and resource JSON is canonicalized without struct round-tripping; duplicate object keys and trailing JSON tokens are rejected at every depth.
 3. **Fail-Closed Cryptographic Boot:** `agbom-gate proxy` verifies the Ed25519 or ECDSA DSSEv1 PAE signature and exact byte-for-byte equality with `agbom.json` before starting upstream transports.
 4. **Mid-Session Rug-Pull Quarantine:** Upstream `notifications/tools/list_changed`, `notifications/prompts/list_changed`, and `notifications/resources/list_changed` are never forwarded before re-verification; any hash drift transitions permanently to `QUARANTINED` (`-32099`) and terminates open SSE streams.
