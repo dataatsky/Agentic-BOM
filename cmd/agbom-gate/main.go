@@ -47,6 +47,8 @@ func main() {
 		runReconcile(os.Args[2:])
 	case "proxy":
 		runProxy(os.Args[2:])
+	case "help", "-h", "--help":
+		usage()
 	default:
 		usage()
 		os.Exit(1)

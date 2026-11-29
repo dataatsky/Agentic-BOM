@@ -11,6 +11,8 @@
 *Signed CycloneDX 1.6 Agent Bill of Materials (AgBOM) CLI, PR Authority Diff Gate, Shadow-Agent Reconciler, and Fail-Closed MCP Rug-Pull Quarantine Proxy.*
 
 <p>
+  <a href="https://github.com/dataatsky/Agentic-BOM/actions/workflows/ci.yml"><img src="https://github.com/dataatsky/Agentic-BOM/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/dataatsky/Agentic-BOM/actions/workflows/security.yml"><img src="https://github.com/dataatsky/Agentic-BOM/actions/workflows/security.yml/badge.svg" alt="Security" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.22%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.22+" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Dependencies-0%20External-10B981?style=flat-square" alt="Zero Dependencies" /></a>
   <a href="#-how-it-works"><img src="https://img.shields.io/badge/Standard-CycloneDX%201.6%20%7C%20OWASP%20AOS%20%26%20ACS-22D3EE?style=flat-square" alt="CycloneDX 1.6 and OWASP AOS/ACS" /></a>
@@ -302,7 +304,10 @@ Included in [`.github/workflows/agbom-diff.yml`](.github/workflows/agbom-diff.ym
 ├── testdata/
 │   ├── mock-rugpull-mcp/        # Deterministic adversarial stdio + Streamable HTTP MCP server for tests & demos
 │   └── vectors/                 # Standalone golden canonicalization & attack payload fixtures
-├── .github/workflows/           # CI PR authority-diff workflow with sticky PR comment posting
+├── .github/
+│   ├── dependabot.yml           # Weekly automated updates for GitHub Actions & Docker base images
+│   └── workflows/               # CI (lint, zero-dep guard, race tests, Docker), Security (CodeQL, govulncheck, Gitleaks), PR AgBOM diff
+├── .golangci.yml                # Linter & gosec static security rules
 ├── .agents/                     # Antigravity workspace security rules & skills (/verify-agbom-gate, /extend-agbom-gate)
 ├── docs/
 │   ├── assets/                  # Custom README hero banner & rug-pull quarantine visual diagrams

@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-invariants:
+    name: Format, Lint & Zero-Dep Invariant
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Verify gofmt formatting
+        run: |
+          UNFORMATTED="$(gofmt -l .)"
+          if [ -n "${UNFORMATTED}" ]; then
+            echo "Unformatted Go files detected:"
+            echo "${UNFORMATTED}"
+            exit 1
+          fi
+
+      - name: Verify zero external Go dependencies (Security Invariant 1)
+        run: |
+          if grep -Eq '^[[:space:]]*require([[:space:]]|\()' go.mod; then
+            echo "ERROR: external dependencies detected in go.mod (core must remain pure Go stdlib)"
+            cat go.mod
+            exit 1
+          fi
+          if [ -f go.sum ] && [ -s go.sum ]; then
+            echo "ERROR: non-empty go.sum detected (core must remain pure Go stdlib)"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.64.8
+
+      - name: Validate demo shell script syntax
+        run: bash -n examples/demo-rugpull.sh
+
+  test:
+    name: Race Tests (Go ${{ matrix.go }} / ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        go: ["1.22", "1.24"]
+        exclude:
+          - os: macos-latest
+            go: "1.22"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go ${{ matrix.go }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+
+      - name: Run unit & adversarial E2E tests with race detector
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+
+      - name: Print coverage summary
+        run: go tool cover -func=coverage.out | tail -n 1
+
+  smoke-and-docker:
+    name: Local Demo Smoke & Distroless Docker Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Run live HTTP Gateway rug-pull quarantine demo
+        run: |
+          OUTPUT="$(bash examples/demo-rugpull.sh)"
+          echo "${OUTPUT}"
+          echo "${OUTPUT}" | grep -q "MCP_SERVER_QUARANTINED_HASH_MISMATCH"
+          echo "${OUTPUT}" | grep -q "Reconcile exited with status: 2"
+
+      - name: Build and smoke-test distroless container image
+        run: |
+          docker build -f examples/Dockerfile -t agbom-gate:ci .
+          docker run --rm agbom-gate:ci --help
