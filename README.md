@@ -1,12 +1,49 @@
-# agbom-gate
+<div align="center">
 
-**Signed CycloneDX 1.6 Agent Bill of Materials (AgBOM) CLI, PR Authority Diff Gate, Runtime Reconciler, and Fail-Closed MCP Rug-Pull Quarantine Proxy.**
+<img src="docs/assets/hero-banner.jpg" alt="agbom-gate — Cryptographic Firewall & Signed Bill of Materials for AI Agents" width="100%" />
 
-> Zero external Go dependencies (`go 1.22+` standard library only) • Aligned with the **OWASP Agent Observability Standard (AOS)** and **OWASP Agent Control Standard (ACS)** • Signed with **Ed25519 DSSE**
+<br />
+
+# 🛡️ agbom-gate
+
+**Your AI agent's code didn't change. Its permissions just did.**
+
+*Signed CycloneDX 1.6 Agent Bill of Materials (AgBOM) CLI, PR Authority Diff Gate, Shadow-Agent Reconciler, and Fail-Closed MCP Rug-Pull Quarantine Proxy.*
+
+<p>
+  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.22%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.22+" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/Dependencies-0%20External-10B981?style=flat-square" alt="Zero Dependencies" /></a>
+  <a href="#-how-it-works"><img src="https://img.shields.io/badge/Standard-CycloneDX%201.6%20%7C%20OWASP%20AOS%20%26%20ACS-22D3EE?style=flat-square" alt="CycloneDX 1.6 and OWASP AOS/ACS" /></a>
+  <a href="#-how-it-works"><img src="https://img.shields.io/badge/Signing-Ed25519%20%26%20ECDSA%20DSSE-6366F1?style=flat-square" alt="Ed25519 and ECDSA DSSE" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-F59E0B?style=flat-square" alt="Apache-2.0 License" /></a>
+</p>
+
+<p>
+  <a href="#-quickstart--live-rug-pull-quarantine-demo"><strong>⚡ 30-Second Demo</strong></a> ·
+  <a href="docs/tutorial.html"><strong>🎓 Interactive Tutorial</strong></a> ·
+  <a href="docs/enterprise-deployment.md"><strong>🏢 Enterprise Guide</strong></a> ·
+  <a href="examples/"><strong>🐳 Docker & K8s Templates</strong></a> ·
+  <a href="SECURITY.md"><strong>🔒 Security Policy</strong></a>
+</p>
+
+</div>
 
 ---
 
-## Why `agbom-gate`?
+## ✨ Meet `agbom-gate`
+
+Modern AI agents don't just run static code — they dynamically discover **MCP tool servers**, delegate to **A2A peer agents**, and query **RAG vector stores** at runtime. If a remote MCP server silently rewrites a tool description tomorrow morning ("rug pull"), flips a `readOnlyHint`, or hides invisible Unicode prompt-injection instructions, **your CI pipeline never even runs** — and your LLM happily executes the attack.
+
+**`agbom-gate` puts a cryptographic contract between your AI agents and everything they can touch:**
+
+- 🔐 **Pin every capability at build time:** Canonicalizes raw MCP `tools/list`, `prompts/list`, and `resources/list` via **RFC 8785 JCS + SHA-256**, hashes system prompts, verifies A2A JWS cards, and seals everything inside a **CycloneDX 1.6 DSSE-signed AgBOM** (Ed25519 or KMS/Sigstore ECDSA).
+- 🛑 **Quarantine rug pulls in milliseconds:** Sits inline over `stdio`, Streamable HTTP + SSE, or as a multi-server Kubernetes gateway. The instant an upstream server mutates a tool — at boot or mid-session — `agbom-gate` isolates and **permanently quarantines it (`-32099`)** while keeping trusted peers online.
+- 🔍 **Gate authority drift in Pull Requests:** Posts an automatic Markdown **Authority Diff** on every PR and blocks merges (`exit 2`) whenever permissions expand, HITL gates disappear, or prompts drift.
+- 🪶 **Zero external dependencies:** Pure Go 1.22+ standard library. Builds offline in seconds into a tiny distroless non-root container (`~10 MB`).
+
+---
+
+## 🤔 Why `agbom-gate`?
 
 In traditional AppSec, risk changes when application code or packages change. Autonomous AI agents break that assumption: an agent can gain write access to production, inherit broader credentials, or ingest poisoned tool instructions from a remote **Model Context Protocol (MCP)** server or **Agent-to-Agent (A2A)** peer **without a single line of your application code changing**.
 
@@ -14,20 +51,26 @@ In traditional AppSec, risk changes when application code or packages change. Au
 | :--- | :--- | :--- | :--- |
 | **SBOM** | What code is running? | Packages, libraries, binaries, licenses | Blind to models, prompts, and runtime permissions |
 | **AIBOM** | What AI components built this? | Model versions, datasets, system prompt hashes | Treats the agent as static; blind to dynamic tools & delegation |
-| **AgBOM (`agbom-gate`)** | **What can this agent access, invoke, or mutate—and under what gates?** | Packages, system prompts, MCP servers, A2A peers (JWS-verified), RAG/memory stores, RFC 8785 SHA-256 tool hashes, allowlists, HITL step-up gates | Reconciled continuously against runtime telemetry to catch shadow drift |
+| **🛡️ AgBOM (`agbom-gate`)** | **What can this agent access, invoke, or mutate—and under what gates?** | Packages, system prompts, MCP servers, A2A peers (JWS-verified), RAG/memory stores, RFC 8785 SHA-256 tool/prompt/resource hashes, allowlists, HITL step-up gates | Reconciled continuously against runtime telemetry to catch shadow drift |
 
-### Threats Defended Against
+### 🚨 Threats Defended Against
 
-- **Tool Poisoning (`tools/list` injection):** Detects hidden prompt-injection directives, invisible Unicode Tags (`U+E0000–U+E007F`), zero-width chars, Trojan Source bidi overrides, `x-mcp-header` header mirroring, and untrusted `readOnlyHint` lies at scan time.
-- **Post-Approval Rug Pulls (Startup & Mid-Session):** Cryptographically pins every tool's raw JSON via **RFC 8785 JCS + two-level SHA-256** inside an Ed25519 DSSE-signed AgBOM. Intercepts both startup `tools/list` and mid-session `notifications/tools/list_changed` (over stdio or SSE) before the LLM ever sees mutated tool definitions.
-- **Cross-Server Tool Shadowing:** Static `LintToolSet` flags tool descriptions referencing sibling or peer tools, while the runtime proxy enforces per-server blast-radius isolation so a quarantined server cannot poison trusted peers.
-- **Argument Stuffing & Unapproved Tool Calls:** Strips tools outside `agbom:allowed_tools`, validates `tools/call` arguments against the **pinned** `inputSchema` (`-32096`), and blocks or webhook-gates `agbom:step_up_approval_tools` (`-32097`).
-- **Unsigned A2A Agent Card Spoofing:** Verifies A2A `/.well-known/agent.json` JWS signatures (`EdDSA` / `ES256`) and fails closed by default on unsigned or tampered cards.
-- **Token Passthrough & Shadow Capabilities:** Strips inbound client `Authorization` headers at the HTTP proxy (enforcing mTLS / externally brokered OBO) and reconciles live ACS/OTLP telemetry against the signed AgBOM to catch shadow MCP servers and undeclared data stores.
+- ☠️ **Tool Poisoning (`tools/list` injection):** Detects hidden prompt-injection directives, invisible Unicode Tags (`U+E0000–U+E007F`), zero-width chars, Trojan Source bidi overrides, `x-mcp-header` header mirroring, and untrusted `readOnlyHint` lies at scan time.
+- 🎭 **Post-Approval Rug Pulls (Startup & Mid-Session):** Cryptographically pins every tool, prompt, and resource's raw JSON via **RFC 8785 JCS + two-level SHA-256** inside a DSSE-signed AgBOM. Intercepts both startup lists and mid-session `notifications/*/list_changed` (over stdio or SSE) before the LLM ever sees mutated definitions.
+- 🪞 **Cross-Server Tool Shadowing:** Static `LintToolSet` flags tool descriptions referencing sibling or peer tools, while the runtime proxy enforces per-server blast-radius isolation so a quarantined server cannot poison trusted peers.
+- 🧱 **Argument Stuffing & Unapproved Tool Calls:** Strips tools outside `agbom:allowed_tools` (fail-closed: empty allows zero tools), validates `tools/call` arguments against the **pinned** `inputSchema` (`-32096`), and blocks or webhook-gates `agbom:step_up_approval_tools` (`-32097`).
+- 🪪 **Unsigned A2A Agent Card Spoofing:** Verifies A2A `/.well-known/agent.json` JWS signatures (`EdDSA` / `ES256`) and fails closed by default on unsigned or tampered cards.
+- 👻 **Token Passthrough & Shadow Capabilities:** Strips inbound client `Authorization` headers at the HTTP proxy (enforcing mTLS / externally brokered OBO) and reconciles live ACS/OTLP telemetry against the signed AgBOM to catch shadow MCP servers and undeclared data stores.
 
 ---
 
-## How It Works
+## ⚙️ How It Works
+
+<div align="center">
+  <img src="docs/assets/rugpull-quarantine.jpg" alt="agbom-gate Proxy quarantining a poisoned MCP server with -32099 while routing trusted MCP traffic" width="92%" />
+</div>
+
+<br />
 
 `agbom-gate` separates **Build-Time Verification (Control Plane)** from **Runtime Enforcement (Data Plane)** around a single cryptographically signed artifact: `agbom.json` + `agbom.dsse.sig`.
 
@@ -37,7 +80,7 @@ flowchart LR
         Repo["Repo Configs, Lockfiles, Prompts,<br/>RAG Stores & A2A Cards"]
         LiveMCP["Live MCP Servers<br/>(stdio / Streamable HTTP)"]
         Scan["agbom-gate scan<br/>JCS SHA-256 + Static Linter + JWS"]
-        AgBOM["Signed CycloneDX 1.6 AgBOM<br/>(agbom.json + Ed25519 DSSE)"]
+        AgBOM["Signed CycloneDX 1.6 AgBOM<br/>(agbom.json + DSSE Sig)"]
         Diff["agbom-gate diff<br/>PR Authority Gate (exit 2)"]
         Reconcile["agbom-gate reconcile<br/>Shadow Agent Detector (exit 2)"]
 
@@ -53,9 +96,9 @@ flowchart LR
         Proxy["agbom-gate proxy<br/>(stdio / HTTP+SSE / Multi-Server Gateway)"]
         Upstream["Upstream MCP Server(s)<br/>(mTLS / Brokered OBO)"]
         Webhook["Optional HITL Approval Webhook"]
-        Telemetry["Dual-Sink Telemetry<br/>(OWASP ACS NDJSON + OTLP/HTTP)"]
+        Telemetry["Dual-Sink Telemetry<br/>(OWASP ACS NDJSON + OTLP/HTTP + /metrics)"]
 
-        AgBOM -. "Fail-closed Ed25519 boot verify" .-> Proxy
+        AgBOM -. "Fail-closed Ed25519/ECDSA boot verify" .-> Proxy
         Client --> Proxy
         Proxy -->|"Verified & Allowed"| Upstream
         Proxy -. "Step-up tools" .-> Webhook
@@ -64,33 +107,41 @@ flowchart LR
     end
 ```
 
-### Quarantine State Machine
+### 🔒 Quarantine State Machine
 
 Every upstream MCP server guarded by `agbom-gate proxy` runs in a strict fail-closed state machine:
 
-1. **`BOOT`:** Verifies the Ed25519 DSSE signature (using DSSEv1 Pre-Authentication Encoding) and byte-for-byte equality with `agbom.json`. Any mismatch aborts immediately before starting upstream connections.
+1. **`BOOT`:** Verifies the Ed25519 or ECDSA DSSE signature (using DSSEv1 Pre-Authentication Encoding) and byte-for-byte equality with `agbom.json`. Any mismatch aborts immediately before starting upstream connections.
 2. **`UNVERIFIED`:** Allows MCP `initialize`, but blocks all `tools/call` requests until `tools/list` is verified.
-3. **`VERIFYING`:** Paginates `tools/list` (hard 50-page DoS cap, rejects duplicate tool names), canonicalizes raw tool JSON via RFC 8785 JCS (preserving unknown/`_meta` fields and exact whitespace/Unicode), verifies `agbom:tools_list_sha256`, compiles and caches each pinned `inputSchema`, strips unapproved tools, and emits `agbom/snapshot`.
-4. **`ACTIVE`:** Enforces `agbom:allowed_tools`, pinned `inputSchema` argument validation (`-32096`), and `agbom:step_up_approval_tools` (`-32097` or external approval webhook). Intercepts upstream `notifications/tools/list_changed` (over stdio or SSE) and silently re-verifies before forwarding anything to the client.
-5. **`QUARANTINED` (Permanent, Fail-Closed):** On any hash mismatch or protocol violation, blocks all subsequent requests with JSON-RPC `-32099` (`MCP_SERVER_QUARANTINED_HASH_MISMATCH`) and emits a high-severity `agbom/quarantined` DFIR event (NDJSON + OTLP span) containing expected/observed hashes, mutated tool names, and a redacted snippet of the injected payload.
+3. **`VERIFYING`:** Paginates `tools/list` (hard 50-page DoS cap, rejects duplicate tool names and duplicate JSON keys), canonicalizes raw JSON via RFC 8785 JCS (preserving unknown/`_meta` fields and exact whitespace/Unicode), verifies `agbom:tools_list_sha256` (plus pinned `prompts/list` & `resources/list`), compiles and caches each pinned `inputSchema`, strips unapproved tools, and emits `agbom/snapshot`.
+4. **`ACTIVE`:** Enforces `agbom:allowed_tools`, pinned `inputSchema` argument validation (`-32096`), and `agbom:step_up_approval_tools` (`-32097` or external approval webhook). Intercepts upstream `notifications/*/list_changed` (over stdio or SSE) and silently re-verifies before forwarding anything to the client.
+5. **`QUARANTINED` (Permanent, Fail-Closed):** On any hash mismatch or protocol violation, immediately cancels open SSE streams, blocks all subsequent requests with JSON-RPC `-32099` (`MCP_SERVER_QUARANTINED_HASH_MISMATCH`), updates `/readyz` + `/metrics`, and emits a high-severity `agbom/quarantined` DFIR event (NDJSON + OTLP span) containing expected/observed hashes, mutated tool names, and a redacted snippet of the injected payload.
 
 ---
 
-## Capabilities at a Glance
+## 🧭 Capabilities at a Glance
 
 | Subcommand | Role | Key Capabilities |
 | :--- | :--- | :--- |
-| **`agbom-gate keygen`** | Key Management | Generates Ed25519 signing keypairs (`agbom.key`, `agbom.pub`) for DSSE envelopes. |
-| **`agbom-gate scan`** | Discovery, Linting & Signing | Scans live stdio or Streamable HTTP MCP servers (mTLS / brokered OBO); discovers `.cursor/mcp.json`, `.vscode/mcp.json`, `claude_desktop_config.json`, lockfiles (`go.mod`, `package-lock.json`, `requirements.txt`, `uv.lock`), RAG/memory stores (`agbom-stores.json`, `.agents/stores.json`), raw system prompts, and A2A Agent Cards (`/.well-known/agent.json` with `EdDSA`/`ES256` JWS verification); supports `--probe-discovered` with cross-server shadowing linting. |
-| **`agbom-gate diff`** | CI / PR Authority Gate | Compares base vs. PR head AgBOMs, outputs a GitHub Markdown report, and exits `2` on `TOOLS_HASH_DRIFT`, `WRITE_CAPABILITY_ESCALATION`, `AUTHORITY_EXPANSION`, `HITL_GATE_REMOVED`, `NEW_MCP_SERVER`, `NEW_A2A_AGENT`, `TOKEN_PASSTHROUGH_ENABLED`, `SYSTEM_PROMPT_DRIFT`, `A2A_CARD_DRIFT`, `A2A_SIGNATURE_DOWNGRADE`, `NEW_DATA_STORE`, or `DATA_ACCESS_ESCALATION`. |
-| **`agbom-gate proxy`** | Runtime Enforcement | Fail-closed MCP proxy over **stdio**, single-server **Streamable HTTP + SSE**, or multi-server **`--routes` HTTP Gateway** (`/mcp/{server-name}`). Strips inbound client `Authorization` headers, validates arguments against pinned schemas, supports optional `--approval-webhook`, and exports OWASP ACS NDJSON + OTLP/HTTP traces. |
-| **`agbom-gate reconcile`** | Shadow Agent Detection | Reconciles a signed AgBOM against live ACS NDJSON and/or OTLP JSON traces, exiting `2` on `SHADOW_MCP_SERVER`, `SHADOW_DATA_STORE`, `UNDECLARED_TOOL_CALL`, `RUNTIME_HASH_DRIFT`, or `QUARANTINE_EVENT_OBSERVED`. |
+| 🔑 **`agbom-gate keygen`** | Key Management | Generates Ed25519 signing keypairs (`agbom.key`, `agbom.pub`) for DSSE envelopes. |
+| 🔎 **`agbom-gate scan`** | Discovery, Linting & Signing | Scans live stdio or Streamable HTTP MCP servers (`tools/list`, `prompts/list`, `resources/list`); discovers `.cursor/mcp.json`, `.vscode/mcp.json`, `claude_desktop_config.json`, lockfiles (`go.mod`, `package-lock.json`, `requirements.txt`, `uv.lock`), RAG/memory stores (`agbom-stores.json`, `.agents/stores.json`), raw system prompts, and A2A Agent Cards (`/.well-known/agent.json` with `EdDSA`/`ES256` JWS verification); signs with local Ed25519 (`--sign-key`) or external KMS/Vault/Sigstore (`--sign-cmd`). |
+| ⚖️ **`agbom-gate diff`** | CI / PR Authority Gate | Compares base vs. PR head AgBOMs, outputs a GitHub Markdown report, and exits `2` on `TOOLS_HASH_DRIFT`, `PROMPTS_HASH_DRIFT`, `RESOURCES_HASH_DRIFT`, `WRITE_CAPABILITY_ESCALATION`, `AUTHORITY_EXPANSION`, `WILDCARD_AUTHORITY_GRANTED`, `HITL_GATE_REMOVED`, `NEW_MCP_SERVER`, `NEW_A2A_AGENT`, `TOKEN_PASSTHROUGH_ENABLED`, `SYSTEM_PROMPT_DRIFT`, `A2A_CARD_DRIFT`, `A2A_SIGNATURE_DOWNGRADE`, `NEW_DATA_STORE`, or `DATA_ACCESS_ESCALATION`. |
+| 🛡️ **`agbom-gate proxy`** | Runtime Enforcement | Fail-closed MCP proxy over **stdio**, single-server **Streamable HTTP + SSE**, or multi-server **`--routes` / `--routes-file` HTTP Gateway** (`/mcp/{server-name}`). Exposes `/healthz`, `/readyz`, `/metrics`, supports inbound HTTPS/mTLS (`--server-tls-*`) & graceful `SIGTERM` drain, strips inbound client `Authorization` headers, validates arguments against pinned schemas, supports `--approval-webhook`, and exports OWASP ACS NDJSON + OTLP/HTTP traces. |
+| 🛰️ **`agbom-gate reconcile`** | Shadow Agent Detection | Reconciles a signed AgBOM against live ACS NDJSON and/or OTLP JSON traces, exiting `2` on `SHADOW_MCP_SERVER`, `SHADOW_DATA_STORE`, `UNDECLARED_TOOL_CALL`, `RUNTIME_HASH_DRIFT`, or `QUARANTINE_EVENT_OBSERVED`. |
 
 ---
 
-## Quickstart & Live Rug-Pull Quarantine Demo
+## ⚡ Quickstart & Live Rug-Pull Quarantine Demo
 
 Requires only **Go 1.22+** (zero external dependencies; builds and tests completely offline).
+
+> **💡 Fastest way to see it in action (30 seconds):**
+> ```bash
+> bash examples/demo-rugpull.sh
+> ```
+> Spins up `mock-rugpull-mcp` behind the `agbom-gate` HTTP Gateway, queries `/healthz`, `/readyz`, and Prometheus `/metrics`, triggers a live rug-pull quarantine (`-32099`), prints the redacted DFIR log, and runs `agbom-gate reconcile`.
+
+Or run the step-by-step stdio walkthrough manually:
 
 ```bash
 # 1. Run all unit & adversarial E2E tests with the race detector
@@ -149,7 +200,7 @@ cat ./demo-out/dfir.ndjson
 
 ---
 
-## Enterprise Usage Examples
+## 🏢 Enterprise Usage Examples
 
 ### 1. Repository, Lockfile, Data-Store, Prompt & A2A Discovery (with Auto-Probing)
 ```bash
@@ -211,11 +262,11 @@ Included in [`.github/workflows/agbom-diff.yml`](.github/workflows/agbom-diff.ym
 
 ---
 
-## Documentation & Deployment Examples
+## 📚 Documentation & Deployment Examples
 
-- **Enterprise Deployment & Integration Guide:** [`docs/enterprise-deployment.md`](docs/enterprise-deployment.md) — covers IDE stdio wrapping, Kubernetes sidecars, central multi-server gateways, CI/CD signing, HITL approval webhooks, SOC reconciliation, and a 30-60-90 day rollout playbook.
-- **Interactive Browser Tutorial:** [`docs/tutorial.html`](docs/tutorial.html) — 100% offline, 6-module hands-on walkthrough of RFC 8785 JCS, Ed25519 DSSE, Quarantine Proxy, PR Authority Diff, and Shadow AI Reconciliation.
-- **Ready-to-Use Deployment Templates (`examples/`):**
+- 🏢 **Enterprise Deployment & Integration Guide:** [`docs/enterprise-deployment.md`](docs/enterprise-deployment.md) — covers IDE stdio wrapping, Kubernetes sidecars, central multi-server gateways, CI/CD & KMS/Sigstore signing, HITL approval webhooks, SOC reconciliation, and a 30-60-90 day rollout playbook.
+- 🎓 **Interactive Browser Tutorial:** [`docs/tutorial.html`](docs/tutorial.html) — 100% offline, 6-module hands-on walkthrough of RFC 8785 JCS, Ed25519 DSSE, Quarantine Proxy, PR Authority Diff, and Shadow AI Reconciliation.
+- 🐳 **Ready-to-Use Deployment Templates (`examples/`):**
   - [`examples/Dockerfile`](examples/Dockerfile) — multi-stage static Go build on `gcr.io/distroless/static-debian12:nonroot`.
   - [`examples/routes.json`](examples/routes.json) — multi-server gateway route manifest with per-route mTLS & brokered OBO configuration.
   - [`examples/k8s-sidecar-and-gateway.yaml`](examples/k8s-sidecar-and-gateway.yaml) — Kubernetes Pod Sidecar, Central MCP Gateway (`Deployment` + `Service` with `/healthz`, `/readyz`, `/metrics`), and hourly `agbom-gate reconcile` `CronJob`.
@@ -224,28 +275,28 @@ Included in [`.github/workflows/agbom-diff.yml`](.github/workflows/agbom-diff.ym
 
 ---
 
-## Proxy JSON-RPC Error Codes
+## 🚦 Proxy JSON-RPC Error Codes
 
 | Code | Meaning |
 | :--- | :--- |
-| `-32099` | `MCP_SERVER_QUARANTINED_HASH_MISMATCH` — Server permanently quarantined due to `tools/list` hash drift or pagination/malformed violation. |
+| `-32099` | `MCP_SERVER_QUARANTINED_HASH_MISMATCH` — Server permanently quarantined due to `tools/list`, `prompts/list`, or `resources/list` hash drift or pagination/malformed violation. |
 | `-32098` | `TOOL_NOT_ALLOWED_BY_AGBOM` / `UNDECLARED_MCP_SERVER` — Tool outside `agbom:allowed_tools`, called before verification, or unknown server requested at gateway. |
 | `-32097` | `STEP_UP_APPROVAL_REQUIRED` — Tool in `agbom:step_up_approval_tools` blocked (no approval webhook configured, denied, or webhook error). |
 | `-32096` | `TOOL_ARGS_SCHEMA_VIOLATION` — `tools/call` arguments violated the pinned `inputSchema` (e.g., argument stuffing when `additionalProperties: false`). |
 
 ---
 
-## Repository Layout
+## 🗂️ Repository Layout
 
 ```text
 .
 ├── cmd/agbom-gate/              # CLI entrypoint (keygen, scan, diff, reconcile, proxy)
 ├── internal/
-│   ├── bom/                     # CycloneDX 1.6 schema, Ed25519 DSSE signer, repo/lockfile/store discovery, A2A JWS verifier
+│   ├── bom/                     # CycloneDX 1.6 schema, Ed25519/ECDSA DSSE signer, repo/lockfile/store discovery, A2A JWS verifier
 │   ├── canon/                   # Pure Go RFC 8785 JCS canonicalizer, two-level SHA-256 hasher, static & cross-tool linter
 │   ├── diff/                    # PR authority-diff engine & GitHub Markdown renderer
 │   ├── mcpclient/               # Stdio & Streamable HTTP/SSE MCP clients (mTLS, brokered OBO, 50-page pagination cap)
-│   ├── proxy/                   # Fail-closed stdio/HTTP/gateway quarantine proxies, pinned JSON Schema validator, HITL webhook
+│   ├── proxy/                   # Fail-closed stdio/HTTP/gateway quarantine proxies, /healthz, /readyz, /metrics, schema validator, HITL webhook
 │   ├── reconcile/               # Runtime-to-declared reconciler for OWASP ACS NDJSON & OTLP/HTTP JSON traces
 │   └── telemetry/               # Dual-sink OWASP ACS NDJSON logger & zero-dependency OTLP/HTTP span exporter
 ├── testdata/
@@ -254,11 +305,16 @@ Included in [`.github/workflows/agbom-diff.yml`](.github/workflows/agbom-diff.ym
 ├── .github/workflows/           # CI PR authority-diff workflow with sticky PR comment posting
 ├── .agents/                     # Antigravity workspace security rules & skills (/verify-agbom-gate, /extend-agbom-gate)
 ├── docs/
+│   ├── assets/                  # Custom README hero banner & rug-pull quarantine visual diagrams
 │   ├── enterprise-deployment.md # Company integration & deployment guide (IDE, K8s sidecar, Gateway, CI/CD, SOC)
 │   └── tutorial.html            # Offline interactive 6-module hands-on browser tutorial
 ├── examples/
 │   ├── Dockerfile               # Multi-stage distroless non-root container image
 │   ├── routes.json              # Multi-server HTTP Gateway route manifest (--routes-file)
-│   └── k8s-sidecar-and-gateway.yaml # Kubernetes Sidecar, Central Gateway, and Reconcile CronJob templates
+│   ├── k8s-sidecar-and-gateway.yaml # Kubernetes Sidecar, Central Gateway, and Reconcile CronJob templates
+│   ├── demo-rugpull.sh          # One-command local enterprise rug-pull quarantine demo
+│   └── docker-compose.yml       # Local containerized sandbox template
+├── LICENSE                      # Apache-2.0 License
+├── SECURITY.md                  # Security policy & vulnerability disclosure invariants
 └── AGENTS.md                    # Workspace architecture & commands
 ```
