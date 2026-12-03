@@ -131,11 +131,10 @@ func SignPayloadAnyKey(payloadType string, payload []byte, priv crypto.Signer, k
 // PAE computes DSSEv1 Pre-Authentication Encoding:
 // "DSSEv1" + SP + LEN(type) + SP + type + SP + LEN(body) + SP + body
 func PAE(payloadType string, payload []byte) []byte {
-	header := fmt.Sprintf("DSSEv1 %d %s %d ", len(payloadType), payloadType, len(payload))
-	out := make([]byte, 0, len(header)+len(payload))
-	out = append(out, header...)
-	out = append(out, payload...)
-	return out
+	var buf bytes.Buffer
+	_, _ = fmt.Fprintf(&buf, "DSSEv1 %d %s %d ", len(payloadType), payloadType, len(payload))
+	_, _ = buf.Write(payload)
+	return buf.Bytes()
 }
 
 // SignPayloadWithFunc wraps payload in a DSSE envelope using an external signing callback

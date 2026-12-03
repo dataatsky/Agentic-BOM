@@ -374,7 +374,7 @@ func isWritableAccessMode(mode string) bool {
 }
 
 func sortedUnionKeys(a, b map[string]*bom.Component) []string {
-	m := make(map[string]struct{}, len(a)+len(b))
+	m := make(map[string]struct{}, len(a))
 	for k := range a {
 		m[k] = struct{}{}
 	}
