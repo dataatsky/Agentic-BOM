@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +28,7 @@ type OTLPExporter struct {
 	tracesURL   string
 	serviceName string
 	client      *http.Client
+	headers     map[string]string
 
 	ch        chan ACSEvent
 	wg        sync.WaitGroup
@@ -34,8 +37,35 @@ type OTLPExporter struct {
 	closed    bool
 }
 
+// ParseOTLPHeaders parses the standard OpenTelemetry OTEL_EXPORTER_OTLP_HEADERS format
+// ("k1=v1,k2=v2" with optional RFC 3986 percent-decoding on values).
+func ParseOTLPHeaders(raw string) map[string]string {
+	out := make(map[string]string)
+	for _, pair := range strings.Split(raw, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k == "" {
+			continue
+		}
+		if decoded, err := url.QueryUnescape(v); err == nil {
+			v = decoded
+		}
+		out[k] = v
+	}
+	return out
+}
+
 // NewOTLPExporter creates an OTLP/HTTP JSON trace exporter targeting endpoint.
 // If endpoint does not already end in /v1/traces, it is appended automatically.
+// Standard OTEL_EXPORTER_OTLP_HEADERS environment headers are automatically loaded if set.
 func NewOTLPExporter(endpoint, serviceName string) *OTLPExporter {
 	return NewOTLPExporterWithClient(endpoint, serviceName, &http.Client{Timeout: 3 * time.Second})
 }
@@ -56,11 +86,30 @@ func NewOTLPExporterWithClient(endpoint, serviceName string, client *http.Client
 		tracesURL:   ep,
 		serviceName: serviceName,
 		client:      client,
+		headers:     ParseOTLPHeaders(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS")),
 		ch:          make(chan ACSEvent, 256),
 	}
 	exp.wg.Add(1)
 	go exp.worker()
 	return exp
+}
+
+// WithHeaders sets additional static HTTP headers (e.g. Authorization, x-api-key) sent on OTLP exports.
+func (e *OTLPExporter) WithHeaders(hdrs map[string]string) *OTLPExporter {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	if e.headers == nil {
+		e.headers = make(map[string]string, len(hdrs))
+	}
+	for k, v := range hdrs {
+		if strings.TrimSpace(k) != "" {
+			e.headers[strings.TrimSpace(k)] = v
+		}
+	}
+	e.mu.Unlock()
+	return e
 }
 
 // ExportEvent enqueues an ACSEvent for asynchronous OTLP/HTTP export.
@@ -115,6 +164,11 @@ func (e *OTLPExporter) sendSingle(ev ACSEvent) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	e.mu.Lock()
+	for k, v := range e.headers {
+		req.Header.Set(k, v)
+	}
+	e.mu.Unlock()
 	resp, err := e.client.Do(req)
 	if err != nil {
 		return
@@ -143,6 +197,9 @@ func BuildOTLPPayload(serviceName string, ev ACSEvent) ([]byte, error) {
 		kvString("agbom.server.name", ev.ServerName),
 		kvString("agbom.event.type", ev.EventType),
 		kvString("agbom.event.severity", ev.Severity),
+	}
+	if ev.Surface != "" {
+		attrs = append(attrs, kvString("agbom.surface", ev.Surface))
 	}
 	if ev.ExpectedHash != "" {
 		attrs = append(attrs, kvString("agbom.tools_list.sha256", ev.ExpectedHash))

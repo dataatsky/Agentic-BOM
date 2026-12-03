@@ -18,6 +18,8 @@ import (
 	"github.com/secops/agbom-gate/internal/telemetry"
 )
 
+const maxHTTPBodyBytes = 16 * 1024 * 1024
+
 // HTTPQuarantineProxy is a fail-closed MCP Streamable HTTP + SSE quarantine proxy.
 // It shares the core QuarantineProxy policy engine (two-level JCS SHA-256 verification,
 // allowed_tools filtering, HITL step-up blocking/webhook, pinned inputSchema argument validation),
@@ -26,6 +28,9 @@ type HTTPQuarantineProxy struct {
 	core   *QuarantineProxy
 	cfg    mcpclient.HTTPConfig
 	client *http.Client
+
+	originsMu      sync.RWMutex
+	allowedOrigins map[string]struct{}
 
 	sessionMu sync.Mutex
 	sessionID string
@@ -37,6 +42,9 @@ type HTTPQuarantineProxy struct {
 func NewHTTPQuarantineProxy(svc *bom.Component, logger *telemetry.Logger, cfg mcpclient.HTTPConfig) (*HTTPQuarantineProxy, error) {
 	if err := mcpclient.ValidateEndpointURL(cfg.EndpointURL, cfg.AllowInsecureLocalhost); err != nil {
 		return nil, err
+	}
+	if cfg.OBOTokenTTL > 0 && cfg.OBOTokenCache == nil {
+		cfg.OBOTokenCache = mcpclient.NewOBOTokenCache()
 	}
 	client, err := mcpclient.BuildHTTPClient(cfg)
 	if err != nil {
@@ -52,6 +60,38 @@ func NewHTTPQuarantineProxy(svc *bom.Component, logger *telemetry.Logger, cfg mc
 		client:   client,
 		reqIDSeq: 800000,
 	}, nil
+}
+
+// SetAllowedOrigins configures an optional Origin header allowlist to block cross-origin
+// DNS-rebinding attacks against Streamable HTTP endpoints per the MCP specification.
+func (p *HTTPQuarantineProxy) SetAllowedOrigins(origins []string) {
+	p.originsMu.Lock()
+	defer p.originsMu.Unlock()
+	if len(origins) == 0 {
+		p.allowedOrigins = nil
+		return
+	}
+	m := make(map[string]struct{}, len(origins))
+	for _, o := range origins {
+		if trimmed := strings.TrimSpace(strings.ToLower(o)); trimmed != "" {
+			m[trimmed] = struct{}{}
+		}
+	}
+	p.allowedOrigins = m
+}
+
+func (p *HTTPQuarantineProxy) isOriginAllowed(origin string) bool {
+	if origin == "" {
+		return true
+	}
+	p.originsMu.RLock()
+	allowed := p.allowedOrigins
+	p.originsMu.RUnlock()
+	if len(allowed) == 0 {
+		return true
+	}
+	_, ok := allowed[strings.TrimSpace(strings.ToLower(origin))]
+	return ok
 }
 
 // SetNHIPrincipal sets the agbom:nhi_principal identity attached to ACS/OTLP telemetry events.
@@ -115,6 +155,13 @@ func (g *HTTPGateway) ProxyFor(serverName string) *HTTPQuarantineProxy {
 	return g.proxies[serverName]
 }
 
+// SetAllowedOrigins propagates an Origin header allowlist to every guarded route in the gateway.
+func (g *HTTPGateway) SetAllowedOrigins(origins []string) {
+	for _, hp := range g.proxies {
+		hp.SetAllowedOrigins(origins)
+	}
+}
+
 // ServeHTTP dispatches /healthz, /readyz, /metrics, and /mcp/{server-name}
 // to the matching isolated HTTPQuarantineProxy.
 // Undeclared server names fail closed with HTTP 404 and JSON-RPC -32098.
@@ -168,6 +215,21 @@ func (g *HTTPGateway) MetricsSnapshots() []ServerMetrics {
 func (p *HTTPQuarantineProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	traceParent := r.Header.Get("traceparent")
 
+	// MCP Streamable HTTP DNS-rebinding defense: validate Origin header if allowlist is configured.
+	if origin := r.Header.Get("Origin"); !p.isOriginAllowed(origin) {
+		p.core.logger.Emit(telemetry.ACSEvent{
+			EventType:    "agbom/tool_blocked",
+			Severity:     "WARN",
+			ServerName:   p.core.serverName,
+			NHIPrincipal: p.core.getNHIPrincipal(),
+			TraceParent:  traceParent,
+			Reason:       fmt.Sprintf("disallowed Origin header %q rejected (DNS rebinding guard)", origin),
+		})
+		w.WriteHeader(http.StatusForbidden)
+		writeHTTPRPCError(w, json.RawMessage("null"), ErrCodeToolBlocked, "ORIGIN_NOT_ALLOWED")
+		return
+	}
+
 	// Security Invariant #7: Never pass through raw client Authorization headers upstream.
 	if r.Header.Get("Authorization") != "" {
 		p.core.logger.Emit(telemetry.ACSEvent{
@@ -193,9 +255,14 @@ func (p *HTTPQuarantineProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 }
 
 func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request, traceParent string) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxHTTPBodyBytes+1))
 	if err != nil {
 		writeHTTPRPCError(w, json.RawMessage("null"), -32700, "read request body: "+err.Error())
+		return
+	}
+	if len(body) > maxHTTPBodyBytes {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		writeHTTPRPCError(w, json.RawMessage("null"), -32600, "request payload exceeds 16 MiB limit")
 		return
 	}
 	trimmed := bytes.TrimSpace(body)
@@ -217,8 +284,10 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	if sid := r.Header.Get("Mcp-Session-Id"); sid != "" {
-		p.setSessionID(sid)
+	// Preserve per-client Mcp-Session-Id without clobbering concurrent sessions in multi-agent gateways.
+	reqSessionID := r.Header.Get("Mcp-Session-Id")
+	if reqSessionID == "" {
+		reqSessionID = p.getSessionID()
 	}
 
 	if len(msg.ID) == 0 || string(msg.ID) == "null" {
@@ -226,7 +295,7 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		resp, err := p.forwardRawPost(r.Context(), trimmed, traceParent)
+		resp, err := p.forwardRawPost(r.Context(), trimmed, traceParent, reqSessionID)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -244,7 +313,7 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 
 	switch msg.Method {
 	case "initialize":
-		respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent)
+		respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent, reqSessionID)
 		if err != nil {
 			writeHTTPRPCError(w, msg.ID, -32603, err.Error())
 			return
@@ -255,7 +324,7 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 		writeHTTPRPC(w, respMsg)
 
 	case "tools/list":
-		filtered, err := p.verifyAndFilterHTTP(r.Context(), traceParent)
+		filtered, err := p.verifyAndFilterHTTP(r.Context(), traceParent, reqSessionID)
 		if err != nil {
 			writeHTTPRPCError(w, msg.ID, ErrCodeQuarantined, "MCP_SERVER_QUARANTINED_HASH_MISMATCH: "+err.Error())
 			return
@@ -269,7 +338,7 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 
 	case "prompts/list":
 		if !p.core.HasPinnedPrompts() {
-			respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent)
+			respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent, reqSessionID)
 			if err != nil {
 				writeHTTPRPCError(w, msg.ID, -32603, err.Error())
 				return
@@ -280,7 +349,7 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 			writeHTTPRPC(w, respMsg)
 			return
 		}
-		items, err := p.verifyPromptsHTTP(r.Context(), traceParent)
+		items, err := p.verifyPromptsHTTP(r.Context(), traceParent, reqSessionID)
 		if err != nil {
 			writeHTTPRPCError(w, msg.ID, ErrCodeQuarantined, "MCP_SERVER_QUARANTINED_HASH_MISMATCH: "+err.Error())
 			return
@@ -292,9 +361,24 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 			Result:  resBytes,
 		})
 
+	case "prompts/get":
+		if code, errMsg, ok := p.core.AuthorizePromptAccess(traceParent); !ok {
+			writeHTTPRPCError(w, msg.ID, code, errMsg)
+			return
+		}
+		respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent, reqSessionID)
+		if err != nil {
+			writeHTTPRPCError(w, msg.ID, -32603, err.Error())
+			return
+		}
+		if sid != "" {
+			w.Header().Set("Mcp-Session-Id", sid)
+		}
+		writeHTTPRPC(w, respMsg)
+
 	case "resources/list":
 		if !p.core.HasPinnedResources() {
-			respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent)
+			respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent, reqSessionID)
 			if err != nil {
 				writeHTTPRPCError(w, msg.ID, -32603, err.Error())
 				return
@@ -305,7 +389,7 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 			writeHTTPRPC(w, respMsg)
 			return
 		}
-		items, err := p.verifyResourcesHTTP(r.Context(), traceParent)
+		items, err := p.verifyResourcesHTTP(r.Context(), traceParent, reqSessionID)
 		if err != nil {
 			writeHTTPRPCError(w, msg.ID, ErrCodeQuarantined, "MCP_SERVER_QUARANTINED_HASH_MISMATCH: "+err.Error())
 			return
@@ -317,6 +401,21 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 			Result:  resBytes,
 		})
 
+	case "resources/read", "resources/subscribe":
+		if code, errMsg, ok := p.core.AuthorizeResourceAccess(traceParent); !ok {
+			writeHTTPRPCError(w, msg.ID, code, errMsg)
+			return
+		}
+		respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent, reqSessionID)
+		if err != nil {
+			writeHTTPRPCError(w, msg.ID, -32603, err.Error())
+			return
+		}
+		if sid != "" {
+			w.Header().Set("Mcp-Session-Id", sid)
+		}
+		writeHTTPRPC(w, respMsg)
+
 	case "tools/call":
 		cleanParams, code, errMsg, ok := p.core.AuthorizeToolCall(r.Context(), msg.Params, traceParent)
 		if !ok {
@@ -324,7 +423,7 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		msg.Params = cleanParams
-		respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent)
+		respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent, reqSessionID)
 		if err != nil {
 			writeHTTPRPCError(w, msg.ID, -32603, err.Error())
 			return
@@ -335,7 +434,7 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 		writeHTTPRPC(w, respMsg)
 
 	default:
-		respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent)
+		respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent, reqSessionID)
 		if err != nil {
 			writeHTTPRPCError(w, msg.ID, -32603, err.Error())
 			return
@@ -365,14 +464,19 @@ func (p *HTTPQuarantineProxy) handleSSE(w http.ResponseWriter, r *http.Request, 
 		}
 	}()
 
+	reqSessionID := r.Header.Get("Mcp-Session-Id")
+	if reqSessionID == "" {
+		reqSessionID = p.getSessionID()
+	}
+
 	upReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, p.cfg.EndpointURL, nil)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	upReq.Header.Set("Accept", "text/event-stream")
-	if sid := p.getSessionID(); sid != "" {
-		upReq.Header.Set("Mcp-Session-Id", sid)
+	if reqSessionID != "" {
+		upReq.Header.Set("Mcp-Session-Id", reqSessionID)
 	}
 	if err := p.applyUpstreamAuth(sseCtx, upReq); err != nil {
 		http.Error(w, "upstream auth failed: "+err.Error(), http.StatusBadGateway)
@@ -420,18 +524,18 @@ func (p *HTTPQuarantineProxy) handleSSE(w http.ResponseWriter, r *http.Request, 
 			switch notif.Method {
 			case "notifications/tools/list_changed":
 				// CRITICAL: Intercept SSE list_changed; re-verify upstream tools/list before forwarding.
-				if _, err := p.verifyAndFilterHTTP(r.Context(), traceParent); err != nil {
+				if _, err := p.verifyAndFilterHTTP(r.Context(), traceParent, reqSessionID); err != nil {
 					return false
 				}
 			case "notifications/prompts/list_changed":
 				if p.core.HasPinnedPrompts() {
-					if _, err := p.verifyPromptsHTTP(r.Context(), traceParent); err != nil {
+					if _, err := p.verifyPromptsHTTP(r.Context(), traceParent, reqSessionID); err != nil {
 						return false
 					}
 				}
 			case "notifications/resources/list_changed":
 				if p.core.HasPinnedResources() {
-					if _, err := p.verifyResourcesHTTP(r.Context(), traceParent); err != nil {
+					if _, err := p.verifyResourcesHTTP(r.Context(), traceParent, reqSessionID); err != nil {
 						return false
 					}
 				}
@@ -480,8 +584,12 @@ func (p *HTTPQuarantineProxy) handleDelete(w http.ResponseWriter, r *http.Reques
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if sid := p.getSessionID(); sid != "" {
-		upReq.Header.Set("Mcp-Session-Id", sid)
+	reqSessionID := r.Header.Get("Mcp-Session-Id")
+	if reqSessionID == "" {
+		reqSessionID = p.getSessionID()
+	}
+	if reqSessionID != "" {
+		upReq.Header.Set("Mcp-Session-Id", reqSessionID)
 	}
 	if err := p.applyUpstreamAuth(reqCtx, upReq); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -496,10 +604,11 @@ func (p *HTTPQuarantineProxy) handleDelete(w http.ResponseWriter, r *http.Reques
 	w.WriteHeader(resp.StatusCode)
 }
 
-func (p *HTTPQuarantineProxy) verifyAndFilterHTTP(ctx context.Context, traceParent string) ([]json.RawMessage, error) {
+func (p *HTTPQuarantineProxy) verifyAndFilterHTTP(ctx context.Context, traceParent, sessionID string) ([]json.RawMessage, error) {
 	return p.core.VerifyWithFetcher(traceParent, func() ([]json.RawMessage, error) {
-		var allTools []json.RawMessage
+		allTools := make([]json.RawMessage, 0)
 		var cursor string
+		seenCursors := make(map[string]struct{})
 		completed := false
 		for page := 0; page < MaxPages; page++ {
 			paramsBytes := []byte("{}")
@@ -511,7 +620,7 @@ func (p *HTTPQuarantineProxy) verifyAndFilterHTTP(ctx context.Context, tracePare
 				ID:      p.nextReqID(),
 				Method:  "tools/list",
 				Params:  paramsBytes,
-			}, traceParent)
+			}, traceParent, sessionID)
 			if err != nil {
 				return nil, fmt.Errorf("upstream tools/list error: %w", err)
 			}
@@ -530,6 +639,10 @@ func (p *HTTPQuarantineProxy) verifyAndFilterHTTP(ctx context.Context, tracePare
 				completed = true
 				break
 			}
+			if _, loop := seenCursors[listRes.NextCursor]; loop {
+				return nil, fmt.Errorf("tools/list pagination cursor loop detected (%q)", listRes.NextCursor)
+			}
+			seenCursors[listRes.NextCursor] = struct{}{}
 			cursor = listRes.NextCursor
 		}
 		if !completed {
@@ -539,21 +652,22 @@ func (p *HTTPQuarantineProxy) verifyAndFilterHTTP(ctx context.Context, tracePare
 	})
 }
 
-func (p *HTTPQuarantineProxy) verifyPromptsHTTP(ctx context.Context, traceParent string) ([]json.RawMessage, error) {
+func (p *HTTPQuarantineProxy) verifyPromptsHTTP(ctx context.Context, traceParent, sessionID string) ([]json.RawMessage, error) {
 	return p.core.VerifyPromptsWithFetcher(traceParent, func() ([]json.RawMessage, error) {
-		return p.fetchHTTPPaginated(ctx, "prompts/list", "prompts", traceParent)
+		return p.fetchHTTPPaginated(ctx, "prompts/list", "prompts", traceParent, sessionID)
 	})
 }
 
-func (p *HTTPQuarantineProxy) verifyResourcesHTTP(ctx context.Context, traceParent string) ([]json.RawMessage, error) {
+func (p *HTTPQuarantineProxy) verifyResourcesHTTP(ctx context.Context, traceParent, sessionID string) ([]json.RawMessage, error) {
 	return p.core.VerifyResourcesWithFetcher(traceParent, func() ([]json.RawMessage, error) {
-		return p.fetchHTTPPaginated(ctx, "resources/list", "resources", traceParent)
+		return p.fetchHTTPPaginated(ctx, "resources/list", "resources", traceParent, sessionID)
 	})
 }
 
-func (p *HTTPQuarantineProxy) fetchHTTPPaginated(ctx context.Context, method, listField, traceParent string) ([]json.RawMessage, error) {
-	var all []json.RawMessage
+func (p *HTTPQuarantineProxy) fetchHTTPPaginated(ctx context.Context, method, listField, traceParent, sessionID string) ([]json.RawMessage, error) {
+	all := make([]json.RawMessage, 0)
 	var cursor string
+	seenCursors := make(map[string]struct{})
 	completed := false
 	for page := 0; page < MaxPages; page++ {
 		paramsBytes := []byte("{}")
@@ -565,7 +679,7 @@ func (p *HTTPQuarantineProxy) fetchHTTPPaginated(ctx context.Context, method, li
 			ID:      p.nextReqID(),
 			Method:  method,
 			Params:  paramsBytes,
-		}, traceParent)
+		}, traceParent, sessionID)
 		if err != nil {
 			return nil, fmt.Errorf("upstream %s error: %w", method, err)
 		}
@@ -591,6 +705,10 @@ func (p *HTTPQuarantineProxy) fetchHTTPPaginated(ctx context.Context, method, li
 			completed = true
 			break
 		}
+		if _, loop := seenCursors[nextCursor]; loop {
+			return nil, fmt.Errorf("%s pagination cursor loop detected (%q)", method, nextCursor)
+		}
+		seenCursors[nextCursor] = struct{}{}
 		cursor = nextCursor
 	}
 	if !completed {
@@ -599,7 +717,7 @@ func (p *HTTPQuarantineProxy) fetchHTTPPaginated(ctx context.Context, method, li
 	return all, nil
 }
 
-func (p *HTTPQuarantineProxy) doUpstreamRPC(ctx context.Context, req rpcMsg, traceParent string) (rpcMsg, string, error) {
+func (p *HTTPQuarantineProxy) doUpstreamRPC(ctx context.Context, req rpcMsg, traceParent, sessionID string) (rpcMsg, string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, p.cfg.EffectiveRPCTimeout())
 	defer cancel()
 
@@ -607,7 +725,7 @@ func (p *HTTPQuarantineProxy) doUpstreamRPC(ctx context.Context, req rpcMsg, tra
 	if err != nil {
 		return rpcMsg{}, "", err
 	}
-	resp, err := p.forwardRawPost(reqCtx, body, traceParent)
+	resp, err := p.forwardRawPost(reqCtx, body, traceParent, sessionID)
 	if err != nil {
 		return rpcMsg{}, "", err
 	}
@@ -629,15 +747,15 @@ func (p *HTTPQuarantineProxy) doUpstreamRPC(ctx context.Context, req rpcMsg, tra
 	return parsed, sid, nil
 }
 
-func (p *HTTPQuarantineProxy) forwardRawPost(ctx context.Context, body []byte, traceParent string) (*http.Response, error) {
+func (p *HTTPQuarantineProxy) forwardRawPost(ctx context.Context, body []byte, traceParent, sessionID string) (*http.Response, error) {
 	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.cfg.EndpointURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	upReq.Header.Set("Content-Type", "application/json")
 	upReq.Header.Set("Accept", "application/json, text/event-stream")
-	if sid := p.getSessionID(); sid != "" {
-		upReq.Header.Set("Mcp-Session-Id", sid)
+	if sessionID != "" {
+		upReq.Header.Set("Mcp-Session-Id", sessionID)
 	}
 	if traceParent != "" {
 		upReq.Header.Set("traceparent", traceParent)

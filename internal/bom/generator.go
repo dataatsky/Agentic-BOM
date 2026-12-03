@@ -62,12 +62,16 @@ func DiscoverRepo(opts DiscoverOptions) (*DiscoveryReport, error) {
 
 	report := &DiscoveryReport{}
 
-	// 1. Discover MCP client configs
+	// 1. Discover MCP client configs across common IDEs and coding agents
 	mcpConfigPaths := []string{
 		filepath.Join(".cursor", "mcp.json"),
 		filepath.Join(".vscode", "mcp.json"),
+		".mcp.json",
+		"mcp.json",
 		"claude_desktop_config.json",
 		filepath.Join(".claude", "claude_desktop_config.json"),
+		filepath.Join(".windsurf", "mcp.json"),
+		filepath.Join(".gemini", "settings.json"),
 	}
 	for _, rel := range mcpConfigPaths {
 		raw, exists, err := readContainedOptionalFile(realRoot, filepath.Join(absRoot, rel))
@@ -137,10 +141,14 @@ func DiscoverRepo(opts DiscoverOptions) (*DiscoveryReport, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read prompt file %s: %w", displayPath, err)
 		}
+		// Static Unicode injection linting on raw system prompt content.
+		promptName := "prompt:" + filepath.ToSlash(displayPath)
+		report.Findings = append(report.Findings, canon.LintPlainText(promptName, filepath.ToSlash(displayPath), string(raw))...)
+
 		sum := sha256.Sum256(raw)
 		report.Components = append(report.Components, Component{
 			Type:    "machine-learning-model",
-			Name:    "prompt:" + filepath.ToSlash(displayPath),
+			Name:    promptName,
 			Version: "pinned",
 			Properties: []Property{
 				{Name: PropSourceFile, Value: filepath.ToSlash(displayPath)},
@@ -277,8 +285,35 @@ func discoverLockfiles(absRoot, realRoot string, report *DiscoveryReport) error 
 	if raw, ok, err := readContainedOptionalFile(realRoot, filepath.Join(absRoot, "uv.lock")); err != nil {
 		return fmt.Errorf("read uv.lock: %w", err)
 	} else if ok {
-		for _, lib := range parseUVLock(raw) {
+		for _, lib := range parseTOMLPackageLock(raw) {
 			addLib(lib.name, lib.version, fmt.Sprintf("pkg:pypi/%s@%s", lib.name, lib.version), "uv.lock")
+		}
+	}
+
+	// poetry.lock
+	if raw, ok, err := readContainedOptionalFile(realRoot, filepath.Join(absRoot, "poetry.lock")); err != nil {
+		return fmt.Errorf("read poetry.lock: %w", err)
+	} else if ok {
+		for _, lib := range parseTOMLPackageLock(raw) {
+			addLib(lib.name, lib.version, fmt.Sprintf("pkg:pypi/%s@%s", lib.name, lib.version), "poetry.lock")
+		}
+	}
+
+	// Cargo.lock
+	if raw, ok, err := readContainedOptionalFile(realRoot, filepath.Join(absRoot, "Cargo.lock")); err != nil {
+		return fmt.Errorf("read Cargo.lock: %w", err)
+	} else if ok {
+		for _, lib := range parseTOMLPackageLock(raw) {
+			addLib(lib.name, lib.version, fmt.Sprintf("pkg:cargo/%s@%s", lib.name, lib.version), "Cargo.lock")
+		}
+	}
+
+	// pnpm-lock.yaml
+	if raw, ok, err := readContainedOptionalFile(realRoot, filepath.Join(absRoot, "pnpm-lock.yaml")); err != nil {
+		return fmt.Errorf("read pnpm-lock.yaml: %w", err)
+	} else if ok {
+		for _, lib := range parsePnpmLock(raw) {
+			addLib(lib.name, lib.version, fmt.Sprintf("pkg:npm/%s@%s", lib.name, lib.version), "pnpm-lock.yaml")
 		}
 	}
 
@@ -400,7 +435,8 @@ func parseRequirementsTxt(raw []byte) []pkgEntry {
 	return out
 }
 
-func parseUVLock(raw []byte) []pkgEntry {
+// parseTOMLPackageLock parses [[package]] tables in uv.lock, poetry.lock, and Cargo.lock.
+func parseTOMLPackageLock(raw []byte) []pkgEntry {
 	var out []pkgEntry
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	inPkg := false
@@ -428,12 +464,57 @@ func parseUVLock(raw []byte) []pkgEntry {
 			continue
 		}
 		if strings.HasPrefix(line, "name = ") {
-			curName = strings.Trim(strings.TrimPrefix(line, "name = "), `"`)
+			curName = strings.Trim(strings.TrimPrefix(line, "name = "), `"'`)
 		} else if strings.HasPrefix(line, "version = ") {
-			curVer = strings.Trim(strings.TrimPrefix(line, "version = "), `"`)
+			curVer = strings.Trim(strings.TrimPrefix(line, "version = "), `"'`)
 		}
 	}
 	flush()
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out
+}
+
+// parsePnpmLock extracts npm packages from the top-level packages: section of pnpm-lock.yaml (v6/v9).
+func parsePnpmLock(raw []byte) []pkgEntry {
+	seen := make(map[string]string)
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	inPackages := false
+	for sc.Scan() {
+		rawLine := sc.Text()
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") {
+			inPackages = trimmed == "packages:"
+			continue
+		}
+		if !inPackages {
+			continue
+		}
+		// Match 2-space indented package key entries like "  '@scope/pkg@1.2.3':" or "  /lodash@4.17.21:"
+		if strings.HasPrefix(rawLine, "  ") && !strings.HasPrefix(rawLine, "    ") && strings.HasSuffix(trimmed, ":") {
+			key := strings.TrimSuffix(trimmed, ":")
+			key = strings.Trim(key, `"'`)
+			key = strings.TrimPrefix(key, "/")
+			// Strip peer-dep suffixes like "(react@18.2.0)"
+			if paren := strings.Index(key, "("); paren != -1 {
+				key = key[:paren]
+			}
+			atIdx := strings.LastIndex(key, "@")
+			if atIdx > 0 && atIdx < len(key)-1 {
+				name := key[:atIdx]
+				ver := key[atIdx+1:]
+				if name != "" && ver != "" {
+					seen[name] = ver
+				}
+			}
+		}
+	}
+	out := make([]pkgEntry, 0, len(seen))
+	for k, v := range seen {
+		out = append(out, pkgEntry{name: k, version: v})
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
 	return out
 }
@@ -483,6 +564,24 @@ func parseMCPConfig(relPath string, raw []byte, report *DiscoveryReport) error {
 			}
 		}
 
+		envKeys := make([]string, 0, len(entry.Env))
+		for ek := range entry.Env {
+			envKeys = append(envKeys, ek)
+		}
+		sort.Strings(envKeys)
+		for _, ek := range envKeys {
+			ev := strings.TrimSpace(entry.Env[ek])
+			if isLikelyHardcodedSecretEnv(ek, ev) {
+				report.Findings = append(report.Findings, canon.Finding{
+					Severity:  "HIGH",
+					Code:      "HARDCODED_ENV_SECRET",
+					ToolName:  name,
+					FieldPath: fmt.Sprintf("%s#/%s/env/%s", filepath.ToSlash(relPath), name, ek),
+					Message:   fmt.Sprintf("hardcoded secret literal in MCP env variable %q in %s (use runtime secret injection or brokered OBO instead)", ek, filepath.ToSlash(relPath)),
+				})
+			}
+		}
+
 		report.MCPTargets = append(report.MCPTargets, DiscoveredMCPTarget{
 			Name:       name,
 			SourceFile: filepath.ToSlash(relPath),
@@ -516,6 +615,31 @@ type mcpServerEntry struct {
 	Args    []string          `json:"args"`
 	URL     string            `json:"url"`
 	Headers map[string]string `json:"headers"`
+	Env     map[string]string `json:"env"`
+}
+
+func isLikelyHardcodedSecretEnv(key, val string) bool {
+	if val == "" {
+		return false
+	}
+	// Allow placeholder / variable expansion syntax like ${GITHUB_TOKEN}, $API_KEY, <REPLACE>, etc.
+	if strings.HasPrefix(val, "$") || (strings.HasPrefix(val, "<") && strings.HasSuffix(val, ">")) ||
+		strings.Contains(strings.ToUpper(val), "REPLACE") || strings.Contains(strings.ToUpper(val), "YOUR_") ||
+		strings.Contains(strings.ToUpper(val), "EXAMPLE") {
+		return false
+	}
+	// Flag known secret token prefixes regardless of env var name.
+	for _, prefix := range []string{"sk-", "ghp_", "gho_", "xoxb-", "xoxp-", "AKIA", "glpat-"} {
+		if strings.HasPrefix(val, prefix) && len(val) >= len(prefix)+8 {
+			return true
+		}
+	}
+	lk := strings.ToLower(key)
+	isSensitiveKey := strings.Contains(lk, "token") || strings.Contains(lk, "secret") ||
+		strings.Contains(lk, "api_key") || strings.Contains(lk, "apikey") ||
+		strings.Contains(lk, "password") || strings.Contains(lk, "passwd") ||
+		strings.Contains(lk, "private_key") || lk == "authorization"
+	return isSensitiveKey && len(val) >= 8
 }
 
 func parseA2ACard(relPath string, raw []byte, opts DiscoverOptions, report *DiscoveryReport) error {

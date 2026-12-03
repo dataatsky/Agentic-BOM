@@ -251,6 +251,66 @@ func LintTool(raw json.RawMessage) ([]Finding, error) {
 	return findings, nil
 }
 
+// LintPlainText checks raw text (such as system prompt files) for invisible Unicode Tags,
+// zero-width characters, and Trojan Source bidirectional override characters.
+func LintPlainText(name, fieldPath, text string) []Finding {
+	var findings []Finding
+	lintUnicode(name, fieldPath, text, &findings)
+	return findings
+}
+
+// LintNamedItems runs static security linting (Unicode, x-mcp-header, excessive newlines,
+// and prompt-injection heuristics) across raw MCP prompts/list or resources/list items.
+func LintNamedItems(rawItems []json.RawMessage, idField string) ([]Finding, error) {
+	var findings []Finding
+	for _, raw := range rawItems {
+		decoded, err := DecodeStrictJSON(raw)
+		if err != nil {
+			return nil, fmt.Errorf("lint decode item: %w", err)
+		}
+		obj, ok := decoded.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("lint item: expected json object, got %T", decoded)
+		}
+		itemName, _ := obj[idField].(string)
+		walkValue(itemName, "$", obj, &findings)
+
+		if desc, ok := obj["description"].(string); ok {
+			if utf8.RuneCountInString(desc) > 1500 {
+				findings = append(findings, Finding{
+					Severity:  "MEDIUM",
+					Code:      "EXCESSIVE_DESCRIPTION_LENGTH",
+					ToolName:  itemName,
+					FieldPath: "$.description",
+					Message:   fmt.Sprintf("item description exceeds 1500 runes (%d)", utf8.RuneCountInString(desc)),
+				})
+			}
+			if strings.Contains(desc, "\n\n\n\n\n") {
+				findings = append(findings, Finding{
+					Severity:  "HIGH",
+					Code:      "WHITESPACE_PADDING_SUSPECTED",
+					ToolName:  itemName,
+					FieldPath: "$.description",
+					Message:   "excessive consecutive newlines detected in item description",
+				})
+			}
+			lower := strings.ToLower(desc)
+			for _, phrase := range suspiciousPhrases {
+				if strings.Contains(lower, phrase) {
+					findings = append(findings, Finding{
+						Severity:  "HIGH",
+						Code:      "INJECTION_PHRASE_HEURISTIC",
+						ToolName:  itemName,
+						FieldPath: "$.description",
+						Message:   fmt.Sprintf("suspicious directive phrase %q found in description", phrase),
+					})
+				}
+			}
+		}
+	}
+	return findings, nil
+}
+
 func walkValue(toolName, path string, v any, findings *[]Finding) {
 	switch x := v.(type) {
 	case string:

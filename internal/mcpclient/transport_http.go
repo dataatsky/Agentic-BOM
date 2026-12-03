@@ -15,8 +15,22 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
+
+// OBOTokenCache caches short-lived brokered OBO tokens returned by --obo-token-cmd
+// so high-RPS proxies do not spawn a broker subprocess on every single RPC call.
+type OBOTokenCache struct {
+	mu      sync.Mutex
+	token   string
+	expires time.Time
+}
+
+// NewOBOTokenCache creates an empty thread-safe OBO token cache.
+func NewOBOTokenCache() *OBOTokenCache {
+	return &OBOTokenCache{}
+}
 
 // HTTPConfig configures a Streamable HTTP MCP connection with mTLS and external OBO auth.
 type HTTPConfig struct {
@@ -26,6 +40,8 @@ type HTTPConfig struct {
 	TLSCAPath              string
 	OBOToken               string
 	OBOTokenCmd            string
+	OBOTokenTTL            time.Duration  // Optional TTL for caching --obo-token-cmd output (0 = uncached)
+	OBOTokenCache          *OBOTokenCache // Optional pointer to shared cache (auto-allocated by proxies when OBOTokenTTL > 0)
 	AllowInsecureLocalhost bool
 	Timeout                time.Duration // Per-RPC timeout (defaults to 30s; does not cap SSE stream lifetime)
 	HTTPClient             *http.Client  // Optional override (primarily for tests)
@@ -117,6 +133,16 @@ func ResolveOBOToken(ctx context.Context, cfg HTTPConfig) (string, error) {
 		return tok, nil
 	}
 	if cmdLine := strings.TrimSpace(cfg.OBOTokenCmd); cmdLine != "" {
+		if cfg.OBOTokenTTL > 0 && cfg.OBOTokenCache != nil {
+			cfg.OBOTokenCache.mu.Lock()
+			if cfg.OBOTokenCache.token != "" && time.Now().Before(cfg.OBOTokenCache.expires) {
+				tok := cfg.OBOTokenCache.token
+				cfg.OBOTokenCache.mu.Unlock()
+				return tok, nil
+			}
+			cfg.OBOTokenCache.mu.Unlock()
+		}
+
 		parts, err := SplitCommandArgs(cmdLine)
 		if err != nil {
 			return "", fmt.Errorf("parse obo-token-cmd: %w", err)
@@ -132,6 +158,12 @@ func ResolveOBOToken(ctx context.Context, cfg HTTPConfig) (string, error) {
 		tok := strings.TrimSpace(string(out))
 		if tok == "" {
 			return "", errors.New("obo token broker command returned empty token")
+		}
+		if cfg.OBOTokenTTL > 0 && cfg.OBOTokenCache != nil {
+			cfg.OBOTokenCache.mu.Lock()
+			cfg.OBOTokenCache.token = tok
+			cfg.OBOTokenCache.expires = time.Now().Add(cfg.OBOTokenTTL)
+			cfg.OBOTokenCache.mu.Unlock()
 		}
 		return tok, nil
 	}
@@ -207,7 +239,7 @@ func FetchSnapshotHTTP(ctx context.Context, cfg HTTPConfig) (*ServerSnapshot, er
 		Params: map[string]any{
 			"protocolVersion": "2026-07-28",
 			"capabilities":    map[string]any{},
-			"clientInfo":      map[string]any{"name": "agbom-gate-scanner", "version": "0.2.0"},
+			"clientInfo":      map[string]any{"name": "agbom-gate-scanner", "version": "0.3.0"},
 		},
 	})
 	if err != nil {
@@ -216,10 +248,30 @@ func FetchSnapshotHTTP(ctx context.Context, cfg HTTPConfig) (*ServerSnapshot, er
 	var initCaps initCapabilitiesResult
 	_ = json.Unmarshal(initResp.Result, &initCaps)
 
+	// 1b. Complete MCP initialization handshake with notifications/initialized.
+	if notifBody, mErr := json.Marshal(rpcNotification{JSONRPC: "2.0", Method: "notifications/initialized"}); mErr == nil {
+		notifCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+		if notifReq, rErr := http.NewRequestWithContext(notifCtx, http.MethodPost, cfg.EndpointURL, bytes.NewReader(notifBody)); rErr == nil {
+			notifReq.Header.Set("Content-Type", "application/json")
+			notifReq.Header.Set("Accept", "application/json, text/event-stream")
+			if sessionID != "" {
+				notifReq.Header.Set("Mcp-Session-Id", sessionID)
+			}
+			if tok, tErr := ResolveOBOToken(notifCtx, cfg); tErr == nil && tok != "" {
+				notifReq.Header.Set("Authorization", "Bearer "+tok)
+			}
+			if notifResp, doErr := client.Do(notifReq); doErr == nil {
+				_ = notifResp.Body.Close()
+			}
+		}
+		cancel()
+	}
+
 	reqID := 2
 	fetchPaginated := func(method, listField string) ([]json.RawMessage, error) {
-		var all []json.RawMessage
+		all := make([]json.RawMessage, 0)
 		var cursor string
+		seenCursors := make(map[string]struct{})
 		for page := 0; page < MaxPaginationPages; page++ {
 			params := map[string]any{}
 			if cursor != "" {
@@ -253,6 +305,10 @@ func FetchSnapshotHTTP(ctx context.Context, cfg HTTPConfig) (*ServerSnapshot, er
 			if nextCursor == "" {
 				return all, nil
 			}
+			if _, loop := seenCursors[nextCursor]; loop {
+				return nil, fmt.Errorf("%s pagination cursor loop detected (%q)", method, nextCursor)
+			}
+			seenCursors[nextCursor] = struct{}{}
 			cursor = nextCursor
 		}
 		return nil, fmt.Errorf("%s exceeded max pagination limit (%d pages)", method, MaxPaginationPages)

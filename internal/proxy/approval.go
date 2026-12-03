@@ -3,6 +3,9 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +16,13 @@ import (
 
 	"github.com/secops/agbom-gate/internal/canon"
 )
+
+// WebhookOptions configures authentication and transport for the HITL step-up approval webhook.
+type WebhookOptions struct {
+	Client      *http.Client
+	BearerToken string // Optional Authorization: Bearer token
+	HMACSecret  string // Optional HMAC-SHA256 secret attached as X-AgBOM-Signature-256: sha256=<hex>
+}
 
 // ApprovalRequest is sent to an external HITL step-up approval hook when a tool listed
 // in agbom:step_up_approval_tools is invoked.
@@ -37,6 +47,13 @@ type ApprovalHook func(ctx context.Context, req ApprovalRequest) (ApprovalRespon
 // NewWebhookApprovalHook creates a fail-closed HTTP POST approval callback hook.
 // Any transport error, non-2xx status, invalid JSON, or approved=false denies execution.
 func NewWebhookApprovalHook(webhookURL string, client *http.Client) ApprovalHook {
+	return NewWebhookApprovalHookWithOptions(webhookURL, WebhookOptions{Client: client})
+}
+
+// NewWebhookApprovalHookWithOptions creates a fail-closed HTTP POST approval callback hook
+// with optional Bearer token authentication, HMAC-SHA256 payload signing, and custom TLS client.
+func NewWebhookApprovalHookWithOptions(webhookURL string, opts WebhookOptions) ApprovalHook {
+	client := opts.Client
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
@@ -45,13 +62,23 @@ func NewWebhookApprovalHook(webhookURL string, client *http.Client) ApprovalHook
 		if err != nil {
 			return ApprovalResponse{}, err
 		}
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(body))
+		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, webhookURL, bytes.NewReader(body))
 		if err != nil {
 			return ApprovalResponse{}, err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		if req.TraceParent != "" {
 			httpReq.Header.Set("traceparent", req.TraceParent)
+		}
+		if tok := strings.TrimSpace(opts.BearerToken); tok != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if opts.HMACSecret != "" {
+			mac := hmac.New(sha256.New, []byte(opts.HMACSecret))
+			_, _ = mac.Write(body)
+			httpReq.Header.Set("X-AgBOM-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 		}
 		resp, err := client.Do(httpReq)
 		if err != nil {
@@ -75,15 +102,21 @@ func NewWebhookApprovalHook(webhookURL string, client *http.Client) ApprovalHook
 
 var (
 	reBearerSecret = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`)
+	reJWTToken     = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
 	reAPIKeySecret = regexp.MustCompile(`\b(?:sk-|ghp_|gho_|xoxb-|AKIA)[A-Za-z0-9_-]{8,}\b`)
+	rePEMBlock     = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	reKVSecret     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[:=]\s*[^\s"',;]{4,}`)
 	reEmailAddress = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 )
 
 // redactText strips common secret/PII patterns and control characters before emitting DFIR snippets.
 func redactText(s string, maxRunes int) string {
 	cleaned := strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s)
+	cleaned = rePEMBlock.ReplaceAllString(cleaned, "[REDACTED_PEM]")
+	cleaned = reJWTToken.ReplaceAllString(cleaned, "[REDACTED_JWT]")
 	cleaned = reBearerSecret.ReplaceAllString(cleaned, "Bearer [REDACTED]")
 	cleaned = reAPIKeySecret.ReplaceAllString(cleaned, "[REDACTED_KEY]")
+	cleaned = reKVSecret.ReplaceAllString(cleaned, "$1=[REDACTED]")
 	cleaned = reEmailAddress.ReplaceAllString(cleaned, "[REDACTED_EMAIL]")
 	cleaned = strings.TrimSpace(cleaned)
 	runes := []rune(cleaned)

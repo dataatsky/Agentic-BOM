@@ -13,6 +13,7 @@
 <p>
   <a href="https://github.com/dataatsky/Agentic-BOM/actions/workflows/ci.yml"><img src="https://github.com/dataatsky/Agentic-BOM/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/dataatsky/Agentic-BOM/actions/workflows/security.yml"><img src="https://github.com/dataatsky/Agentic-BOM/actions/workflows/security.yml/badge.svg" alt="Security" /></a>
+  <a href="https://dataatsky.github.io/Agentic-BOM/"><img src="https://img.shields.io/badge/Interactive%20Tutorial-Live%20Demo-8B5CF6?style=flat-square&logo=githubpages&logoColor=white" alt="Interactive Tutorial on GitHub Pages" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27+" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Dependencies-0%20External-10B981?style=flat-square" alt="Zero Dependencies" /></a>
   <a href="#-how-it-works"><img src="https://img.shields.io/badge/Standard-CycloneDX%201.6%20%7C%20OWASP%20AOS%20%26%20ACS-22D3EE?style=flat-square" alt="CycloneDX 1.6 and OWASP AOS/ACS" /></a>
@@ -22,7 +23,7 @@
 
 <p>
   <a href="#-quickstart--live-rug-pull-quarantine-demo"><strong>⚡ 30-Second Demo</strong></a> ·
-  <a href="docs/tutorial.html"><strong>🎓 Interactive Tutorial</strong></a> ·
+  <a href="https://dataatsky.github.io/Agentic-BOM/"><strong>🎓 Interactive Tutorial</strong></a> ·
   <a href="docs/enterprise-deployment.md"><strong>🏢 Enterprise Guide</strong></a> ·
   <a href="examples/"><strong>🐳 Docker & K8s Templates</strong></a> ·
   <a href="SECURITY.md"><strong>🔒 Security Policy</strong></a>
@@ -125,11 +126,14 @@ Every upstream MCP server guarded by `agbom-gate proxy` runs in a strict fail-cl
 
 | Subcommand | Role | Key Capabilities |
 | :--- | :--- | :--- |
-| 🔑 **`agbom-gate keygen`** | Key Management | Generates Ed25519 signing keypairs (`agbom.key`, `agbom.pub`) for DSSE envelopes. |
-| 🔎 **`agbom-gate scan`** | Discovery, Linting & Signing | Scans live stdio or Streamable HTTP MCP servers (`tools/list`, `prompts/list`, `resources/list`); discovers `.cursor/mcp.json`, `.vscode/mcp.json`, `claude_desktop_config.json`, lockfiles (`go.mod`, `package-lock.json`, `requirements.txt`, `uv.lock`), RAG/memory stores (`agbom-stores.json`, `.agents/stores.json`), raw system prompts, and A2A Agent Cards (`/.well-known/agent.json` with `EdDSA`/`ES256` JWS verification); signs with local Ed25519 (`--sign-key`) or external KMS/Vault/Sigstore (`--sign-cmd`). |
-| ⚖️ **`agbom-gate diff`** | CI / PR Authority Gate | Compares base vs. PR head AgBOMs, outputs a GitHub Markdown report, and exits `2` on `TOOLS_HASH_DRIFT`, `PROMPTS_HASH_DRIFT`, `RESOURCES_HASH_DRIFT`, `WRITE_CAPABILITY_ESCALATION`, `AUTHORITY_EXPANSION`, `WILDCARD_AUTHORITY_GRANTED`, `HITL_GATE_REMOVED`, `NEW_MCP_SERVER`, `NEW_A2A_AGENT`, `TOKEN_PASSTHROUGH_ENABLED`, `SYSTEM_PROMPT_DRIFT`, `A2A_CARD_DRIFT`, `A2A_SIGNATURE_DOWNGRADE`, `NEW_DATA_STORE`, or `DATA_ACCESS_ESCALATION`. |
-| 🛡️ **`agbom-gate proxy`** | Runtime Enforcement | Fail-closed MCP proxy over **stdio**, single-server **Streamable HTTP + SSE**, or multi-server **`--routes` / `--routes-file` HTTP Gateway** (`/mcp/{server-name}`). Exposes `/healthz`, `/readyz`, `/metrics`, supports inbound HTTPS/mTLS (`--server-tls-*`) & graceful `SIGTERM` drain, strips inbound client `Authorization` headers, validates arguments against pinned schemas, supports `--approval-webhook`, and exports OWASP ACS NDJSON + OTLP/HTTP traces. |
-| 🛰️ **`agbom-gate reconcile`** | Shadow Agent Detection | Reconciles a signed AgBOM against live ACS NDJSON and/or OTLP JSON traces, exiting `2` on `SHADOW_MCP_SERVER`, `SHADOW_DATA_STORE`, `UNDECLARED_TOOL_CALL`, `RUNTIME_HASH_DRIFT`, or `QUARANTINE_EVENT_OBSERVED`. |
+| 🔑 **`agbom-gate keygen`** | Key Management | Generates Ed25519 (raw or PKCS#8/SPKI PEM) or ECDSA P-256/P-384 (PEM) signing keypairs (`--alg`, `--format`) for DSSE envelopes. |
+| 🔎 **`agbom-gate scan`** | Discovery, Linting & Signing | Scans live stdio or Streamable HTTP MCP servers (`tools/list`, `prompts/list`, `resources/list` with full MCP `notifications/initialized` handshake & process-group cleanup); discovers `.cursor/mcp.json`, `.vscode/mcp.json`, `.mcp.json`, `.windsurf/mcp.json`, `.gemini/settings.json`, `claude_desktop_config.json`, lockfiles (`go.mod`, `package-lock.json`, `pnpm-lock.yaml`, `requirements.txt`, `uv.lock`, `poetry.lock`, `Cargo.lock`), RAG/memory stores, raw system prompts (with Unicode injection linting), hardcoded MCP `env` secrets, and A2A Agent Cards (`EdDSA`/`ES256`/`ES384`); emits CycloneDX 1.6 `serialNumber`, `metadata.tools`, `bom-ref`, and `dependencies` graph. |
+| ✍️ **`agbom-gate sign`** | Decoupled Signing | Validates and signs an existing `agbom.json` into `agbom.dsse.sig` with Ed25519/ECDSA keys (`--sign-key`) or external KMS/Vault/Sigstore (`--sign-cmd`) for split build-and-sign SLSA pipelines. |
+| ✅ **`agbom-gate verify`** | Offline Verification | Cryptographically verifies signed `agbom.json` + `agbom.dsse.sig` (Ed25519/ECDSA PEM/JWK/raw) + CycloneDX 1.6 invariants, or verifies standalone A2A Agent Card JWS (`--a2a-card`), in `text` or `json` format. |
+| ⚖️ **`agbom-gate diff`** | CI / PR Authority Gate | Compares base vs. PR head AgBOMs (`--format markdown\|json\|sarif`) and exits `2` on `TOOLS_HASH_DRIFT`, `PROMPTS_HASH_DRIFT`, `RESOURCES_HASH_DRIFT`, `WRITE_CAPABILITY_ESCALATION`, `AUTHORITY_EXPANSION`, `WILDCARD_AUTHORITY_GRANTED`, `HITL_GATE_REMOVED`, `NEW_MCP_SERVER`, `NEW_A2A_AGENT`, `TOKEN_PASSTHROUGH_ENABLED`, `ENDPOINT_CHANGED`, `TRANSPORT_SECURITY_DOWNGRADE`, `SYSTEM_PROMPT_DRIFT`, `SYSTEM_PROMPT_REMOVED`, `A2A_CARD_DRIFT`, `A2A_SIGNATURE_DOWNGRADE`, `NEW_DATA_STORE`, or `DATA_ACCESS_ESCALATION`. |
+| 🛡️ **`agbom-gate proxy`** | Runtime Enforcement | Fail-closed MCP proxy over **stdio**, single-server **Streamable HTTP + SSE**, or multi-server **`--routes` / `--routes-file` HTTP Gateway** (`/mcp/{server-name}`). Enforces pinned `tools/list`, `prompts/list` (gating `prompts/get`), and `resources/list` (gating `resources/read`), validates JSON Schema Draft 2020-12 (`$defs`/`$ref`, `prefixItems`, `patternProperties`, `not`), blocks DNS-rebinding (`--allowed-origins`), supports inbound HTTPS/mTLS, per-client `Mcp-Session-Id` isolation, OBO token TTL caching (`--obo-token-ttl`), HMAC/Bearer HITL webhooks, `/healthz`, `/readyz`, `/metrics`, and ACS NDJSON + OTLP/HTTP traces (`OTEL_EXPORTER_OTLP_HEADERS`). |
+| 🛰️ **`agbom-gate reconcile`** | Shadow Agent Detection | Reconciles a signed AgBOM against live ACS NDJSON and/or OTLP JSON traces (surface-aware across tools, prompts, and resources) in `markdown`, `json`, or `sarif` format, exiting `2` on `SHADOW_MCP_SERVER`, `SHADOW_DATA_STORE`, `UNDECLARED_TOOL_CALL`, `RUNTIME_HASH_DRIFT`, or `QUARANTINE_EVENT_OBSERVED`. |
+| 🏷️ **`agbom-gate version`** | Build Metadata | Prints binary version, git commit, build date, Go runtime, and platform (`--json` supported). |
 
 ---
 
@@ -267,7 +271,7 @@ Included in [`.github/workflows/agbom-diff.yml`](.github/workflows/agbom-diff.ym
 ## 📚 Documentation & Deployment Examples
 
 - 🏢 **Enterprise Deployment & Integration Guide:** [`docs/enterprise-deployment.md`](docs/enterprise-deployment.md) — covers IDE stdio wrapping, Kubernetes sidecars, central multi-server gateways, CI/CD & KMS/Sigstore signing, HITL approval webhooks, SOC reconciliation, and a 30-60-90 day rollout playbook.
-- 🎓 **Interactive Browser Tutorial:** [`docs/tutorial.html`](docs/tutorial.html) — 100% offline, 6-module hands-on walkthrough of RFC 8785 JCS, Ed25519 DSSE, Quarantine Proxy, PR Authority Diff, and Shadow AI Reconciliation.
+- 🎓 **Interactive Browser Tutorial:** [**Launch Live on GitHub Pages**](https://dataatsky.github.io/Agentic-BOM/) (or open [`docs/tutorial.html`](docs/tutorial.html) offline) — 100% self-contained, 6-module hands-on walkthrough of RFC 8785 JCS, Ed25519 DSSE, Quarantine Proxy, PR Authority Diff, and Shadow AI Reconciliation.
 - 🐳 **Ready-to-Use Deployment Templates (`examples/`):**
   - [`examples/Dockerfile`](examples/Dockerfile) — multi-stage static Go build on `gcr.io/distroless/static-debian12:nonroot`.
   - [`examples/routes.json`](examples/routes.json) — multi-server gateway route manifest with per-route mTLS & brokered OBO configuration.
@@ -292,7 +296,7 @@ Included in [`.github/workflows/agbom-diff.yml`](.github/workflows/agbom-diff.ym
 
 ```text
 .
-├── cmd/agbom-gate/              # CLI entrypoint (keygen, scan, diff, reconcile, proxy)
+├── cmd/agbom-gate/              # CLI entrypoint (keygen, scan, sign, verify, diff, reconcile, proxy, version)
 ├── internal/
 │   ├── bom/                     # CycloneDX 1.6 schema, Ed25519/ECDSA DSSE signer, repo/lockfile/store discovery, A2A JWS verifier
 │   ├── canon/                   # Pure Go RFC 8785 JCS canonicalizer, two-level SHA-256 hasher, static & cross-tool linter

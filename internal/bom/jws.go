@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -74,21 +75,30 @@ func LoadJWSVerifyKey(raw []byte) (crypto.PublicKey, error) {
 			}
 			return ed25519.PublicKey(xb), nil
 		case "EC":
-			if jwk.Crv != "P-256" {
-				return nil, fmt.Errorf("unsupported EC curve %q", jwk.Crv)
+			var curve elliptic.Curve
+			var coordSize int
+			switch jwk.Crv {
+			case "P-256":
+				curve = elliptic.P256()
+				coordSize = 32
+			case "P-384":
+				curve = elliptic.P384()
+				coordSize = 48
+			default:
+				return nil, fmt.Errorf("unsupported EC curve %q (supported: P-256, P-384)", jwk.Crv)
 			}
 			xb, err1 := base64.RawURLEncoding.DecodeString(jwk.X)
 			yb, err2 := base64.RawURLEncoding.DecodeString(jwk.Y)
-			if err1 != nil || err2 != nil || len(xb) == 0 || len(yb) == 0 || len(xb) > 32 || len(yb) > 32 {
-				return nil, errors.New("invalid P-256 JWK coordinates")
+			if err1 != nil || err2 != nil || len(xb) == 0 || len(yb) == 0 || len(xb) > coordSize || len(yb) > coordSize {
+				return nil, fmt.Errorf("invalid %s JWK coordinates", jwk.Crv)
 			}
-			uncompressed := make([]byte, 65)
+			uncompressed := make([]byte, 1+2*coordSize)
 			uncompressed[0] = 0x04
-			copy(uncompressed[1+(32-len(xb)):33], xb)
-			copy(uncompressed[33+(32-len(yb)):65], yb)
-			pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed)
+			copy(uncompressed[1+(coordSize-len(xb)):1+coordSize], xb)
+			copy(uncompressed[1+coordSize+(coordSize-len(yb)):1+2*coordSize], yb)
+			pub, err := ecdsa.ParseUncompressedPublicKey(curve, uncompressed)
 			if err != nil {
-				return nil, fmt.Errorf("P-256 JWK point invalid: %w", err)
+				return nil, fmt.Errorf("%s JWK point invalid: %w", jwk.Crv, err)
 			}
 			return pub, nil
 		default:
@@ -266,6 +276,42 @@ func SignA2ACardES256(rawCard []byte, priv *ecdsa.PrivateKey, keyID string) ([]b
 	return json.MarshalIndent(obj, "", "  ")
 }
 
+// SignA2ACardES384 signs an A2A Agent Card JSON object with ECDSA P-384 (alg: "ES384")
+// using IEEE P1363 96-byte (r || s) JWS encoding.
+func SignA2ACardES384(rawCard []byte, priv *ecdsa.PrivateKey, keyID string) ([]byte, error) {
+	if priv == nil || priv.Curve != elliptic.P384() {
+		return nil, errors.New("ES384 requires a P-384 ECDSA private key")
+	}
+	obj, canonical, err := stripAndCanonicalizeA2ACard(rawCard)
+	if err != nil {
+		return nil, err
+	}
+	hdr := map[string]string{"alg": "ES384"}
+	if keyID != "" {
+		hdr["kid"] = keyID
+	}
+	hdrBytes, _ := json.Marshal(hdr)
+	b64Protected := base64.RawURLEncoding.EncodeToString(hdrBytes)
+	b64Payload := base64.RawURLEncoding.EncodeToString(canonical)
+	digest := sha512.Sum384([]byte(b64Protected + "." + b64Payload))
+
+	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+	if err != nil {
+		return nil, err
+	}
+	rawSig := make([]byte, 96)
+	r.FillBytes(rawSig[:48])
+	s.FillBytes(rawSig[48:])
+
+	sigEntry := []A2ASignature{{
+		Protected: b64Protected,
+		Signature: base64.RawURLEncoding.EncodeToString(rawSig),
+	}}
+	sigJSON, _ := json.Marshal(sigEntry)
+	obj["signatures"] = sigJSON
+	return json.MarshalIndent(obj, "", "  ")
+}
+
 func stripAndCanonicalizeA2ACard(rawCard []byte) (map[string]json.RawMessage, []byte, error) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(rawCard, &obj); err != nil {
@@ -324,7 +370,22 @@ func verifyJWSSigningInput(b64Protected, signingInput, b64Sig string, pub crypto
 			return errors.New("ES256 JWS signature verification failed")
 		}
 		return nil
+	case "ES384":
+		ecPub, ok := pub.(*ecdsa.PublicKey)
+		if !ok || ecPub.Curve != elliptic.P384() {
+			return fmt.Errorf("JWS alg ES384 requires P-384 ECDSA public key, got %T", pub)
+		}
+		if len(sigBytes) != 96 {
+			return fmt.Errorf("invalid ES384 signature length %d (expected 96)", len(sigBytes))
+		}
+		r := new(big.Int).SetBytes(sigBytes[:48])
+		s := new(big.Int).SetBytes(sigBytes[48:])
+		digest := sha512.Sum384([]byte(signingInput))
+		if !ecdsa.Verify(ecPub, digest[:], r, s) {
+			return errors.New("ES384 JWS signature verification failed")
+		}
+		return nil
 	default:
-		return fmt.Errorf("unsupported or unsafe JWS alg %q (supported: EdDSA, ES256)", hdr.Alg)
+		return fmt.Errorf("unsupported or unsafe JWS alg %q (supported: EdDSA, ES256, ES384)", hdr.Alg)
 	}
 }

@@ -14,12 +14,23 @@ import (
 	"github.com/secops/agbom-gate/internal/canon"
 )
 
+const maxValidationDepth = 64
+
+type patternProp struct {
+	re     *regexp.Regexp
+	schema *CompiledSchema
+}
+
 // CompiledSchema validates MCP tool call params.arguments against a pinned JSON Schema
-// (Draft-07 / 2020-12 core subset) without external dependencies.
+// (Draft-07 / 2020-12 core subset, including local $defs/$ref) without external dependencies.
 type CompiledSchema struct {
+	ref                  *CompiledSchema
 	types                []string
 	properties           map[string]*CompiledSchema
+	patternProps         []patternProp
 	required             []string
+	minProperties        *int
+	maxProperties        *int
 	hasAdditionalProps   bool
 	allowAdditionalProps bool
 	additionalPropSchema *CompiledSchema
@@ -35,12 +46,22 @@ type CompiledSchema struct {
 	exclusiveMax         *float64
 	multipleOf           *float64
 	items                *CompiledSchema
+	prefixItems          []*CompiledSchema
+	hasAdditionalItems   bool
+	allowAdditionalItems bool
+	additionalItemSchema *CompiledSchema
 	minItems             *int
 	maxItems             *int
 	uniqueItems          bool
 	anyOf                []*CompiledSchema
 	oneOf                []*CompiledSchema
 	allOf                []*CompiledSchema
+	notSchema            *CompiledSchema
+}
+
+type schemaCompiler struct {
+	root  any
+	cache map[string]*CompiledSchema
 }
 
 // CompileInputSchema parses a tool's raw inputSchema JSON into a CompiledSchema.
@@ -52,26 +73,94 @@ func CompileInputSchema(raw json.RawMessage) (*CompiledSchema, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode inputSchema: %w", err)
 	}
-	return compileSchemaNode(node)
+	sc := &schemaCompiler{
+		root:  node,
+		cache: make(map[string]*CompiledSchema),
+	}
+	return sc.compileNode(node)
 }
 
-func compileSchemaNode(node any) (*CompiledSchema, error) {
+func (sc *schemaCompiler) compileNode(node any) (*CompiledSchema, error) {
 	switch v := node.(type) {
 	case bool:
 		if v {
-			return &CompiledSchema{}, nil
+			return &CompiledSchema{allowAdditionalProps: true, allowAdditionalItems: true}, nil
 		}
 		// Boolean schema "false" rejects every value.
 		return &CompiledSchema{types: []string{"__never__"}}, nil
 	case map[string]any:
-		return compileSchemaObject(v)
+		cs := &CompiledSchema{allowAdditionalProps: true, allowAdditionalItems: true}
+		if err := sc.populateObject(cs, v); err != nil {
+			return nil, err
+		}
+		return cs, nil
 	default:
 		return nil, fmt.Errorf("schema must be object or boolean, got %T", node)
 	}
 }
 
-func compileSchemaObject(obj map[string]any) (*CompiledSchema, error) {
-	cs := &CompiledSchema{allowAdditionalProps: true}
+func (sc *schemaCompiler) resolveLocalRef(ref string) (*CompiledSchema, error) {
+	if cached, ok := sc.cache[ref]; ok {
+		return cached, nil
+	}
+	if ref != "#" && !strings.HasPrefix(ref, "#/") {
+		return nil, fmt.Errorf("unsupported external or non-pointer $ref %q (only local #/... pointers are permitted)", ref)
+	}
+
+	target := sc.root
+	if ref != "#" {
+		tokens := strings.Split(strings.TrimPrefix(ref, "#/"), "/")
+		for _, rawTok := range tokens {
+			tok := strings.NewReplacer("~1", "/", "~0", "~").Replace(rawTok)
+			switch cur := target.(type) {
+			case map[string]any:
+				next, ok := cur[tok]
+				if !ok {
+					return nil, fmt.Errorf("unresolved $ref %q: key %q not found", ref, tok)
+				}
+				target = next
+			case []any:
+				idx, err := strconv.Atoi(tok)
+				if err != nil || idx < 0 || idx >= len(cur) {
+					return nil, fmt.Errorf("unresolved $ref %q: invalid array index %q", ref, tok)
+				}
+				target = cur[idx]
+			default:
+				return nil, fmt.Errorf("unresolved $ref %q: cannot traverse %T", ref, target)
+			}
+		}
+	}
+
+	// Pre-register placeholder in cache BEFORE recursing to handle cyclic $ref schemas safely.
+	placeholder := &CompiledSchema{allowAdditionalProps: true, allowAdditionalItems: true}
+	sc.cache[ref] = placeholder
+
+	switch tv := target.(type) {
+	case bool:
+		if !tv {
+			placeholder.types = []string{"__never__"}
+		}
+		return placeholder, nil
+	case map[string]any:
+		if err := sc.populateObject(placeholder, tv); err != nil {
+			delete(sc.cache, ref)
+			return nil, fmt.Errorf("$ref %q: %w", ref, err)
+		}
+		return placeholder, nil
+	default:
+		delete(sc.cache, ref)
+		return nil, fmt.Errorf("$ref %q target must be object or boolean, got %T", ref, target)
+	}
+}
+
+func (sc *schemaCompiler) populateObject(cs *CompiledSchema, obj map[string]any) error {
+	if refStr, ok := obj["$ref"].(string); ok && refStr != "" {
+		target, err := sc.resolveLocalRef(refStr)
+		if err != nil {
+			return err
+		}
+		cs.ref = target
+	}
 
 	if t, ok := obj["type"]; ok {
 		switch tv := t.(type) {
@@ -89,11 +178,30 @@ func compileSchemaObject(obj map[string]any) (*CompiledSchema, error) {
 	if props, ok := obj["properties"].(map[string]any); ok {
 		cs.properties = make(map[string]*CompiledSchema, len(props))
 		for k, v := range props {
-			sub, err := compileSchemaNode(v)
+			sub, err := sc.compileNode(v)
 			if err != nil {
-				return nil, fmt.Errorf("property %q: %w", k, err)
+				return fmt.Errorf("property %q: %w", k, err)
 			}
 			cs.properties[k] = sub
+		}
+	}
+
+	if pprops, ok := obj["patternProperties"].(map[string]any); ok {
+		pkeys := make([]string, 0, len(pprops))
+		for pat := range pprops {
+			pkeys = append(pkeys, pat)
+		}
+		sort.Strings(pkeys)
+		for _, pat := range pkeys {
+			re, err := regexp.Compile(pat)
+			if err != nil {
+				return fmt.Errorf("invalid patternProperties regex %q: %w", pat, err)
+			}
+			sub, err := sc.compileNode(pprops[pat])
+			if err != nil {
+				return fmt.Errorf("patternProperties %q: %w", pat, err)
+			}
+			cs.patternProps = append(cs.patternProps, patternProp{re: re, schema: sub})
 		}
 	}
 
@@ -106,15 +214,22 @@ func compileSchemaObject(obj map[string]any) (*CompiledSchema, error) {
 		sort.Strings(cs.required)
 	}
 
+	if v, ok := asInt(obj["minProperties"]); ok {
+		cs.minProperties = &v
+	}
+	if v, ok := asInt(obj["maxProperties"]); ok {
+		cs.maxProperties = &v
+	}
+
 	if ap, ok := obj["additionalProperties"]; ok {
 		cs.hasAdditionalProps = true
 		switch apv := ap.(type) {
 		case bool:
 			cs.allowAdditionalProps = apv
 		case map[string]any:
-			sub, err := compileSchemaObject(apv)
+			sub, err := sc.compileNode(apv)
 			if err != nil {
-				return nil, fmt.Errorf("additionalProperties: %w", err)
+				return fmt.Errorf("additionalProperties: %w", err)
 			}
 			cs.additionalPropSchema = sub
 		}
@@ -124,7 +239,7 @@ func compileSchemaObject(obj map[string]any) (*CompiledSchema, error) {
 		for _, item := range ev {
 			b, err := canonicalValue(item)
 			if err != nil {
-				return nil, fmt.Errorf("enum value: %w", err)
+				return fmt.Errorf("enum value: %w", err)
 			}
 			cs.enumVals = append(cs.enumVals, b)
 		}
@@ -133,7 +248,7 @@ func compileSchemaObject(obj map[string]any) (*CompiledSchema, error) {
 	if cv, ok := obj["const"]; ok {
 		b, err := canonicalValue(cv)
 		if err != nil {
-			return nil, fmt.Errorf("const value: %w", err)
+			return fmt.Errorf("const value: %w", err)
 		}
 		cs.hasConst = true
 		cs.constVal = b
@@ -148,7 +263,7 @@ func compileSchemaObject(obj map[string]any) (*CompiledSchema, error) {
 	if pat, ok := obj["pattern"].(string); ok {
 		re, err := regexp.Compile(pat)
 		if err != nil {
-			return nil, fmt.Errorf("invalid schema regex %q: %w", pat, err)
+			return fmt.Errorf("invalid schema regex %q: %w", pat, err)
 		}
 		cs.pattern = re
 	}
@@ -169,13 +284,40 @@ func compileSchemaObject(obj map[string]any) (*CompiledSchema, error) {
 		cs.multipleOf = &v
 	}
 
+	if pi, ok := obj["prefixItems"]; ok {
+		list, err := sc.compileList(pi)
+		if err != nil {
+			return fmt.Errorf("prefixItems: %w", err)
+		}
+		cs.prefixItems = list
+	}
 	if items, ok := obj["items"]; ok {
-		if _, isArr := items.([]any); !isArr {
-			sub, err := compileSchemaNode(items)
+		if arr, isArr := items.([]any); isArr {
+			// Draft-07 tuple validation form: items: [schema0, schema1, ...]
+			list, err := sc.compileList(arr)
 			if err != nil {
-				return nil, fmt.Errorf("items: %w", err)
+				return fmt.Errorf("items: %w", err)
+			}
+			cs.prefixItems = list
+		} else {
+			sub, err := sc.compileNode(items)
+			if err != nil {
+				return fmt.Errorf("items: %w", err)
 			}
 			cs.items = sub
+		}
+	}
+	if ai, ok := obj["additionalItems"]; ok {
+		cs.hasAdditionalItems = true
+		switch aiv := ai.(type) {
+		case bool:
+			cs.allowAdditionalItems = aiv
+		case map[string]any:
+			sub, err := sc.compileNode(aiv)
+			if err != nil {
+				return fmt.Errorf("additionalItems: %w", err)
+			}
+			cs.additionalItemSchema = sub
 		}
 	}
 	if v, ok := asInt(obj["minItems"]); ok {
@@ -189,27 +331,34 @@ func compileSchemaObject(obj map[string]any) (*CompiledSchema, error) {
 	}
 
 	var err error
-	if cs.anyOf, err = compileSchemaList(obj["anyOf"]); err != nil {
-		return nil, fmt.Errorf("anyOf: %w", err)
+	if cs.anyOf, err = sc.compileList(obj["anyOf"]); err != nil {
+		return fmt.Errorf("anyOf: %w", err)
 	}
-	if cs.oneOf, err = compileSchemaList(obj["oneOf"]); err != nil {
-		return nil, fmt.Errorf("oneOf: %w", err)
+	if cs.oneOf, err = sc.compileList(obj["oneOf"]); err != nil {
+		return fmt.Errorf("oneOf: %w", err)
 	}
-	if cs.allOf, err = compileSchemaList(obj["allOf"]); err != nil {
-		return nil, fmt.Errorf("allOf: %w", err)
+	if cs.allOf, err = sc.compileList(obj["allOf"]); err != nil {
+		return fmt.Errorf("allOf: %w", err)
+	}
+	if notRaw, ok := obj["not"]; ok {
+		sub, err := sc.compileNode(notRaw)
+		if err != nil {
+			return fmt.Errorf("not: %w", err)
+		}
+		cs.notSchema = sub
 	}
 
-	return cs, nil
+	return nil
 }
 
-func compileSchemaList(raw any) ([]*CompiledSchema, error) {
+func (sc *schemaCompiler) compileList(raw any) ([]*CompiledSchema, error) {
 	arr, ok := raw.([]any)
 	if !ok {
 		return nil, nil
 	}
 	out := make([]*CompiledSchema, 0, len(arr))
 	for i, item := range arr {
-		sub, err := compileSchemaNode(item)
+		sub, err := sc.compileNode(item)
 		if err != nil {
 			return nil, fmt.Errorf("[%d]: %w", i, err)
 		}
@@ -219,6 +368,9 @@ func compileSchemaList(raw any) ([]*CompiledSchema, error) {
 }
 
 func (s *CompiledSchema) allowsNull() bool {
+	if s.ref != nil && s.ref.allowsNull() {
+		return true
+	}
 	for _, t := range s.types {
 		if t == "null" {
 			return true
@@ -228,11 +380,11 @@ func (s *CompiledSchema) allowsNull() bool {
 }
 
 func (s *CompiledSchema) impliesObjectType() bool {
-	return len(s.required) > 0 || len(s.properties) > 0 || s.hasAdditionalProps
+	return len(s.required) > 0 || len(s.properties) > 0 || len(s.patternProps) > 0 || s.hasAdditionalProps || s.minProperties != nil || s.maxProperties != nil
 }
 
 func (s *CompiledSchema) impliesArrayType() bool {
-	return s.items != nil || s.minItems != nil || s.maxItems != nil || s.uniqueItems
+	return s.items != nil || len(s.prefixItems) > 0 || s.minItems != nil || s.maxItems != nil || s.uniqueItems
 }
 
 // ValidateArguments validates a raw JSON params.arguments payload against the compiled schema,
@@ -250,10 +402,19 @@ func (s *CompiledSchema) ValidateArguments(argsRaw json.RawMessage) error {
 	if s == nil {
 		return nil
 	}
-	return s.validateValue("$.arguments", val)
+	return s.validateValue("$.arguments", val, 0)
 }
 
-func (s *CompiledSchema) validateValue(path string, val any) error {
+func (s *CompiledSchema) validateValue(path string, val any, depth int) error {
+	if depth > maxValidationDepth {
+		return fmt.Errorf("%s: exceeded max schema validation depth (%d)", path, maxValidationDepth)
+	}
+	if s.ref != nil {
+		if err := s.ref.validateValue(path, val, depth+1); err != nil {
+			return err
+		}
+	}
+
 	if len(s.types) > 0 {
 		matched := false
 		for _, expected := range s.types {
@@ -343,9 +504,35 @@ func (s *CompiledSchema) validateValue(path string, val any) error {
 		if s.maxItems != nil && len(x) > *s.maxItems {
 			return fmt.Errorf("%s: array length %d > maxItems %d", path, len(x), *s.maxItems)
 		}
-		if s.items != nil {
+		if len(s.prefixItems) > 0 {
 			for i, elem := range x {
-				if err := s.items.validateValue(fmt.Sprintf("%s[%d]", path, i), elem); err != nil {
+				elemPath := fmt.Sprintf("%s[%d]", path, i)
+				if i < len(s.prefixItems) {
+					if err := s.prefixItems[i].validateValue(elemPath, elem, depth+1); err != nil {
+						return err
+					}
+					continue
+				}
+				if s.items != nil {
+					if err := s.items.validateValue(elemPath, elem, depth+1); err != nil {
+						return err
+					}
+					continue
+				}
+				if s.hasAdditionalItems {
+					if !s.allowAdditionalItems {
+						return fmt.Errorf("%s: additional tuple item not allowed by pinned inputSchema", elemPath)
+					}
+					if s.additionalItemSchema != nil {
+						if err := s.additionalItemSchema.validateValue(elemPath, elem, depth+1); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		} else if s.items != nil {
+			for i, elem := range x {
+				if err := s.items.validateValue(fmt.Sprintf("%s[%d]", path, i), elem, depth+1); err != nil {
 					return err
 				}
 			}
@@ -366,6 +553,12 @@ func (s *CompiledSchema) validateValue(path string, val any) error {
 		}
 
 	case map[string]any:
+		if s.minProperties != nil && len(x) < *s.minProperties {
+			return fmt.Errorf("%s: object property count %d < minProperties %d", path, len(x), *s.minProperties)
+		}
+		if s.maxProperties != nil && len(x) > *s.maxProperties {
+			return fmt.Errorf("%s: object property count %d > maxProperties %d", path, len(x), *s.maxProperties)
+		}
 		for _, reqKey := range s.required {
 			if _, ok := x[reqKey]; !ok {
 				return fmt.Errorf("%s: missing required property %q", path, reqKey)
@@ -379,18 +572,27 @@ func (s *CompiledSchema) validateValue(path string, val any) error {
 		for _, k := range keys {
 			v := x[k]
 			childPath := path + "." + k
+			matched := false
 			if propSchema, ok := s.properties[k]; ok {
-				if err := propSchema.validateValue(childPath, v); err != nil {
+				matched = true
+				if err := propSchema.validateValue(childPath, v, depth+1); err != nil {
 					return err
 				}
-				continue
 			}
-			if s.hasAdditionalProps {
+			for _, pp := range s.patternProps {
+				if pp.re.MatchString(k) {
+					matched = true
+					if err := pp.schema.validateValue(childPath, v, depth+1); err != nil {
+						return err
+					}
+				}
+			}
+			if !matched && s.hasAdditionalProps {
 				if !s.allowAdditionalProps {
 					return fmt.Errorf("%s: additional property %q not allowed by pinned inputSchema", childPath, k)
 				}
 				if s.additionalPropSchema != nil {
-					if err := s.additionalPropSchema.validateValue(childPath, v); err != nil {
+					if err := s.additionalPropSchema.validateValue(childPath, v, depth+1); err != nil {
 						return err
 					}
 				}
@@ -400,7 +602,7 @@ func (s *CompiledSchema) validateValue(path string, val any) error {
 
 	if len(s.allOf) > 0 {
 		for _, sub := range s.allOf {
-			if err := sub.validateValue(path, val); err != nil {
+			if err := sub.validateValue(path, val, depth+1); err != nil {
 				return err
 			}
 		}
@@ -408,7 +610,7 @@ func (s *CompiledSchema) validateValue(path string, val any) error {
 	if len(s.anyOf) > 0 {
 		matched := false
 		for _, sub := range s.anyOf {
-			if sub.validateValue(path, val) == nil {
+			if sub.validateValue(path, val, depth+1) == nil {
 				matched = true
 				break
 			}
@@ -420,12 +622,17 @@ func (s *CompiledSchema) validateValue(path string, val any) error {
 	if len(s.oneOf) > 0 {
 		matches := 0
 		for _, sub := range s.oneOf {
-			if sub.validateValue(path, val) == nil {
+			if sub.validateValue(path, val, depth+1) == nil {
 				matches++
 			}
 		}
 		if matches != 1 {
 			return fmt.Errorf("%s: value matched %d oneOf subschemas (expected exactly 1)", path, matches)
+		}
+	}
+	if s.notSchema != nil {
+		if s.notSchema.validateValue(path, val, depth+1) == nil {
+			return fmt.Errorf("%s: value must not match 'not' subschema", path)
 		}
 	}
 

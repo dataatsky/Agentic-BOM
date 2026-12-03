@@ -16,6 +16,7 @@ import (
 type Observation struct {
 	EventType    string
 	ServerName   string
+	Surface      string // tools (default), prompts, resources
 	ToolName     string
 	DataStore    string
 	ObservedHash string
@@ -25,18 +26,18 @@ type Observation struct {
 
 // Finding represents a discrepancy between live runtime telemetry and the declared signed AgBOM.
 type Finding struct {
-	Severity string // CRITICAL, HIGH, MEDIUM
-	Code     string
-	Target   string
-	Details  string
+	Severity string `json:"severity"` // CRITICAL, HIGH, MEDIUM
+	Code     string `json:"code"`
+	Target   string `json:"target"`
+	Details  string `json:"details"`
 }
 
 // Result summarizes runtime-to-declared reconciliation.
 type Result struct {
-	ExitCode     int // 0 = clean, 2 = shadow capability or runtime drift detected
-	Observations int
-	Findings     []Finding
-	Markdown     string
+	ExitCode     int       `json:"exit_code"` // 0 = clean, 2 = shadow capability or runtime drift detected
+	Observations int       `json:"observations"`
+	Findings     []Finding `json:"findings"`
+	Markdown     string    `json:"markdown,omitempty"`
 }
 
 // ParseTelemetry decodes runtime observations from either OWASP ACS NDJSON logs
@@ -106,6 +107,7 @@ func parseSingleRecord(raw []byte) ([]Observation, error) {
 	var rec struct {
 		EventType    string   `json:"event_type"`
 		ServerName   string   `json:"server_name"`
+		Surface      string   `json:"surface"`
 		ToolName     string   `json:"tool_name"`
 		DataStore    string   `json:"data_store"`
 		ObservedHash string   `json:"observed_hash"`
@@ -121,6 +123,7 @@ func parseSingleRecord(raw []byte) ([]Observation, error) {
 	return []Observation{{
 		EventType:    rec.EventType,
 		ServerName:   rec.ServerName,
+		Surface:      rec.Surface,
 		ToolName:     rec.ToolName,
 		DataStore:    rec.DataStore,
 		ObservedHash: rec.ObservedHash,
@@ -167,6 +170,8 @@ func parseOTLPBatch(raw []byte) ([]Observation, error) {
 						}
 					case "agbom.server.name":
 						obs.ServerName = attr.Value.StringValue
+					case "agbom.surface":
+						obs.Surface = attr.Value.StringValue
 					case "agbom.tool.name":
 						obs.ToolName = attr.Value.StringValue
 					case "agbom.data.store":
@@ -261,15 +266,25 @@ func Reconcile(declared *bom.BOM, observations []Observation) Result {
 				})
 			}
 
-			// 4. Runtime tools_list_sha256 drift check
+			// 4. Runtime hash drift check (surface-aware: tools, prompts, or resources)
 			if obs.ObservedHash != "" {
-				expectedHash, _ := svc.GetProperty(bom.PropToolsListSHA256)
+				propName := bom.PropToolsListSHA256
+				surfaceLabel := "tools_list_sha256"
+				switch strings.ToLower(strings.TrimSpace(obs.Surface)) {
+				case "prompts":
+					propName = bom.PropPromptsListSHA256
+					surfaceLabel = "prompts_list_sha256"
+				case "resources":
+					propName = bom.PropResourcesListSHA256
+					surfaceLabel = "resources_list_sha256"
+				}
+				expectedHash, _ := svc.GetProperty(propName)
 				if expectedHash != "" && obs.ObservedHash != expectedHash {
 					addFinding(Finding{
 						Severity: "CRITICAL",
 						Code:     "RUNTIME_HASH_DRIFT",
 						Target:   obs.ServerName,
-						Details:  fmt.Sprintf("Observed tools_list_sha256 %s differs from declared AgBOM hash %s", shortHash(obs.ObservedHash), shortHash(expectedHash)),
+						Details:  fmt.Sprintf("Observed %s %s differs from declared AgBOM hash %s", surfaceLabel, shortHash(obs.ObservedHash), shortHash(expectedHash)),
 					})
 				}
 			}
@@ -331,4 +346,72 @@ func renderMarkdown(findings []Finding, obsCount, exitCode int) string {
 		fmt.Fprintf(&b, "| **%s** | `%s` | `%s` | %s |\n", f.Severity, f.Target, f.Code, f.Details)
 	}
 	return b.String()
+}
+
+// JSON renders the reconciliation result as formatted JSON.
+func (r Result) JSON() ([]byte, error) {
+	payload := struct {
+		Status       string    `json:"status"`
+		ExitCode     int       `json:"exit_code"`
+		Observations int       `json:"observations"`
+		Findings     []Finding `json:"findings"`
+	}{
+		Status:       "PASS",
+		ExitCode:     r.ExitCode,
+		Observations: r.Observations,
+		Findings:     r.Findings,
+	}
+	if r.ExitCode != 0 {
+		payload.Status = "DRIFT_DETECTED"
+	}
+	if payload.Findings == nil {
+		payload.Findings = []Finding{}
+	}
+	return json.MarshalIndent(payload, "", "  ")
+}
+
+// SARIF renders the reconciliation result in SARIF 2.1.0 format for SIEM/Code Scanning ingestion.
+func (r Result) SARIF(artifactURI string) ([]byte, error) {
+	if artifactURI == "" {
+		artifactURI = "agbom.json"
+	}
+	results := make([]map[string]any, 0, len(r.Findings))
+	for _, f := range r.Findings {
+		level := "warning"
+		if f.Severity == "CRITICAL" || f.Severity == "HIGH" {
+			level = "error"
+		}
+		results = append(results, map[string]any{
+			"ruleId": f.Code,
+			"level":  level,
+			"message": map[string]any{
+				"text": fmt.Sprintf("[%s] %s: %s", f.Severity, f.Target, f.Details),
+			},
+			"locations": []map[string]any{
+				{
+					"physicalLocation": map[string]any{
+						"artifactLocation": map[string]any{
+							"uri": artifactURI,
+						},
+					},
+				},
+			},
+		})
+	}
+	sarifDoc := map[string]any{
+		"$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+		"version": "2.1.0",
+		"runs": []map[string]any{
+			{
+				"tool": map[string]any{
+					"driver": map[string]any{
+						"name":           "agbom-gate",
+						"informationUri": "https://github.com/dataatsky/Agentic-BOM",
+					},
+				},
+				"results": results,
+			},
+		},
+	}
+	return json.MarshalIndent(sarifDoc, "", "  ")
 }
