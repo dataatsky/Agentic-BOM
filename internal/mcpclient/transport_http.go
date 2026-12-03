@@ -261,6 +261,7 @@ func FetchSnapshotHTTP(ctx context.Context, cfg HTTPConfig) (*ServerSnapshot, er
 				notifReq.Header.Set("Authorization", "Bearer "+tok)
 			}
 			if notifResp, doErr := client.Do(notifReq); doErr == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(notifResp.Body, 4096))
 				_ = notifResp.Body.Close()
 			}
 		}
@@ -324,19 +325,27 @@ func FetchSnapshotHTTP(ctx context.Context, cfg HTTPConfig) (*ServerSnapshot, er
 	// 3. optional prompts/list
 	if hasCapability(initCaps.Capabilities.Prompts) {
 		prompts, err := fetchPaginated("prompts/list", "prompts")
-		if err != nil && !isMethodNotFound(err) {
-			return nil, err
+		if err != nil {
+			if !isMethodNotFound(err) {
+				return nil, err
+			}
+		} else {
+			snap.HasPromptsCap = true
+			snap.Prompts = prompts
 		}
-		snap.Prompts = prompts
 	}
 
 	// 4. optional resources/list
 	if hasCapability(initCaps.Capabilities.Resources) {
 		resources, err := fetchPaginated("resources/list", "resources")
-		if err != nil && !isMethodNotFound(err) {
-			return nil, err
+		if err != nil {
+			if !isMethodNotFound(err) {
+				return nil, err
+			}
+		} else {
+			snap.HasResourcesCap = true
+			snap.Resources = resources
 		}
-		snap.Resources = resources
 	}
 
 	return snap, nil

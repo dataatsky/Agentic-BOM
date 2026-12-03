@@ -13,15 +13,18 @@ import (
 	"unicode/utf16"
 )
 
+const maxJSONDepth = 128
+
 // DecodeStrictJSON decodes a single JSON value using json.Number while strictly rejecting:
 //  1. Duplicate object keys at any nesting depth (RFC 8785 Section 3.1 / I-JSON compliance,
 //     preventing last-key-wins vs first-key-wins parser differential attacks).
-//  2. Trailing tokens or garbage after the root JSON value.
+//  2. Excessive nesting depth (>128) to prevent stack-exhaustion DoS.
+//  3. Trailing tokens or garbage after the root JSON value.
 func DecodeStrictJSON(raw []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 
-	val, err := decodeStrictValue(dec)
+	val, err := decodeStrictValue(dec, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -34,7 +37,10 @@ func DecodeStrictJSON(raw []byte) (any, error) {
 	return val, nil
 }
 
-func decodeStrictValue(dec *json.Decoder) (any, error) {
+func decodeStrictValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > maxJSONDepth {
+		return nil, fmt.Errorf("json nesting depth exceeds limit (%d)", maxJSONDepth)
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		if errors.Is(err, io.EOF) {
@@ -42,10 +48,10 @@ func decodeStrictValue(dec *json.Decoder) (any, error) {
 		}
 		return nil, fmt.Errorf("decode json: %w", err)
 	}
-	return decodeStrictFromToken(dec, tok)
+	return decodeStrictFromToken(dec, tok, depth)
 }
 
-func decodeStrictFromToken(dec *json.Decoder, tok json.Token) (any, error) {
+func decodeStrictFromToken(dec *json.Decoder, tok json.Token, depth int) (any, error) {
 	switch v := tok.(type) {
 	case json.Delim:
 		switch v {
@@ -63,7 +69,7 @@ func decodeStrictFromToken(dec *json.Decoder, tok json.Token) (any, error) {
 				if _, dup := obj[key]; dup {
 					return nil, fmt.Errorf("duplicate json object key %q", key)
 				}
-				val, err := decodeStrictValue(dec)
+				val, err := decodeStrictValue(dec, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -81,7 +87,7 @@ func decodeStrictFromToken(dec *json.Decoder, tok json.Token) (any, error) {
 		case '[':
 			arr := make([]any, 0)
 			for dec.More() {
-				elem, err := decodeStrictValue(dec)
+				elem, err := decodeStrictValue(dec, depth+1)
 				if err != nil {
 					return nil, err
 				}

@@ -214,10 +214,10 @@ func (sc *schemaCompiler) populateObject(cs *CompiledSchema, obj map[string]any)
 		sort.Strings(cs.required)
 	}
 
-	if v, ok := asInt(obj["minProperties"]); ok {
+	if v, ok := asNonNegInt(obj["minProperties"]); ok {
 		cs.minProperties = &v
 	}
-	if v, ok := asInt(obj["maxProperties"]); ok {
+	if v, ok := asNonNegInt(obj["maxProperties"]); ok {
 		cs.maxProperties = &v
 	}
 
@@ -254,10 +254,10 @@ func (sc *schemaCompiler) populateObject(cs *CompiledSchema, obj map[string]any)
 		cs.constVal = b
 	}
 
-	if v, ok := asInt(obj["minLength"]); ok {
+	if v, ok := asNonNegInt(obj["minLength"]); ok {
 		cs.minLength = &v
 	}
-	if v, ok := asInt(obj["maxLength"]); ok {
+	if v, ok := asNonNegInt(obj["maxLength"]); ok {
 		cs.maxLength = &v
 	}
 	if pat, ok := obj["pattern"].(string); ok {
@@ -320,10 +320,10 @@ func (sc *schemaCompiler) populateObject(cs *CompiledSchema, obj map[string]any)
 			cs.additionalItemSchema = sub
 		}
 	}
-	if v, ok := asInt(obj["minItems"]); ok {
+	if v, ok := asNonNegInt(obj["minItems"]); ok {
 		cs.minItems = &v
 	}
-	if v, ok := asInt(obj["maxItems"]); ok {
+	if v, ok := asNonNegInt(obj["maxItems"]); ok {
 		cs.maxItems = &v
 	}
 	if u, ok := obj["uniqueItems"].(bool); ok {
@@ -368,7 +368,14 @@ func (sc *schemaCompiler) compileList(raw any) ([]*CompiledSchema, error) {
 }
 
 func (s *CompiledSchema) allowsNull() bool {
-	if s.ref != nil && s.ref.allowsNull() {
+	return s.allowsNullDepth(0)
+}
+
+func (s *CompiledSchema) allowsNullDepth(depth int) bool {
+	if s == nil || depth > maxValidationDepth {
+		return false
+	}
+	if s.ref != nil && s.ref.allowsNullDepth(depth+1) {
 		return true
 	}
 	for _, t := range s.types {
@@ -400,6 +407,10 @@ func (s *CompiledSchema) ValidateArguments(argsRaw json.RawMessage) error {
 		return fmt.Errorf("$.arguments: %w", err)
 	}
 	if s == nil {
+		// Per MCP spec, tools/call params.arguments must be a JSON object when provided.
+		if _, isObj := val.(map[string]any); !isObj {
+			return fmt.Errorf("$.arguments: expected type object, got %s", actualJSONType(val))
+		}
 		return nil
 	}
 	return s.validateValue("$.arguments", val, 0)
@@ -492,7 +503,7 @@ func (s *CompiledSchema) validateValue(path string, val any, depth int) error {
 		}
 		if s.multipleOf != nil {
 			q := f / *s.multipleOf
-			if math.Abs(q-math.Round(q)) > 1e-9 {
+			if math.IsNaN(q) || math.IsInf(q, 0) || math.Abs(q-math.Round(q)) > 1e-9 {
 				return fmt.Errorf("%s: value %v is not a multiple of %v", path, f, *s.multipleOf)
 			}
 		}
@@ -706,9 +717,9 @@ func asFloat(v any) (float64, bool) {
 	}
 }
 
-func asInt(v any) (int, bool) {
+func asNonNegInt(v any) (int, bool) {
 	f, ok := asFloat(v)
-	if !ok || math.Trunc(f) != f {
+	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < 0 || f > 1e15 {
 		return 0, false
 	}
 	return int(f), true

@@ -203,6 +203,9 @@ func parseOTLPBatch(raw []byte) ([]Observation, error) {
 // flagging shadow MCP servers, shadow data stores, undeclared tool invocations,
 // hash mismatches, and quarantine events.
 func Reconcile(declared *bom.BOM, observations []Observation) Result {
+	if declared == nil {
+		declared = &bom.BOM{}
+	}
 	declaredSvcs := map[string]*bom.Component{}
 	declaredStores := map[string]*bom.Component{}
 	for i := range declared.Components {

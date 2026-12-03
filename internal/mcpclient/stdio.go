@@ -48,9 +48,11 @@ func (e *rpcError) Error() string {
 
 // ServerSnapshot holds raw JSON definitions fetched from an MCP server during scan.
 type ServerSnapshot struct {
-	Tools     []json.RawMessage
-	Prompts   []json.RawMessage
-	Resources []json.RawMessage
+	Tools           []json.RawMessage
+	Prompts         []json.RawMessage
+	Resources       []json.RawMessage
+	HasPromptsCap   bool
+	HasResourcesCap bool
 }
 
 type initCapabilitiesResult struct {
@@ -262,19 +264,27 @@ func FetchSnapshotOverPipes(w io.Writer, r io.Reader) (*ServerSnapshot, error) {
 	// 3. optional prompts/list when advertised in initialize capabilities
 	if hasCapability(initCaps.Capabilities.Prompts) {
 		prompts, err := fetchPaginated("prompts/list", "prompts")
-		if err != nil && !isMethodNotFound(err) {
-			return nil, err
+		if err != nil {
+			if !isMethodNotFound(err) {
+				return nil, err
+			}
+		} else {
+			snap.HasPromptsCap = true
+			snap.Prompts = prompts
 		}
-		snap.Prompts = prompts
 	}
 
 	// 4. optional resources/list when advertised in initialize capabilities
 	if hasCapability(initCaps.Capabilities.Resources) {
 		resources, err := fetchPaginated("resources/list", "resources")
-		if err != nil && !isMethodNotFound(err) {
-			return nil, err
+		if err != nil {
+			if !isMethodNotFound(err) {
+				return nil, err
+			}
+		} else {
+			snap.HasResourcesCap = true
+			snap.Resources = resources
 		}
-		snap.Resources = resources
 	}
 
 	return snap, nil

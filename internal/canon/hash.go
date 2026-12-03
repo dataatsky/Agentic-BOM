@@ -27,6 +27,13 @@ func HashToolSet(rawTools []json.RawMessage) (string, []ToolPin, error) {
 	pins := make([]ToolPin, 0, len(rawTools))
 
 	for _, raw := range rawTools {
+		// Preserve all fields inside the tool object (including unknown/_meta fields)
+		// and enforce strict I-JSON duplicate-key rejection before inspecting fields.
+		jcsBytes, err := JCS(raw)
+		if err != nil {
+			return "", nil, fmt.Errorf("jcs transform failed: %w", err)
+		}
+
 		var envelope struct {
 			Name        string `json:"name"`
 			Annotations *struct {
@@ -34,7 +41,7 @@ func HashToolSet(rawTools []json.RawMessage) (string, []ToolPin, error) {
 				DestructiveHint *bool `json:"destructiveHint"`
 			} `json:"annotations"`
 		}
-		if err := json.Unmarshal(raw, &envelope); err != nil {
+		if err := json.Unmarshal(jcsBytes, &envelope); err != nil {
 			return "", nil, fmt.Errorf("invalid tool json: %w", err)
 		}
 		if envelope.Name == "" {
@@ -44,13 +51,6 @@ func HashToolSet(rawTools []json.RawMessage) (string, []ToolPin, error) {
 			return "", nil, fmt.Errorf("duplicate tool name detected: %s", envelope.Name)
 		}
 		seen[envelope.Name] = struct{}{}
-
-		// Preserve all fields inside the tool object (including unknown/_meta fields)
-		// so attackers cannot smuggle instructions via unmodeled keys.
-		jcsBytes, err := JCS(raw)
-		if err != nil {
-			return "", nil, fmt.Errorf("jcs transform failed for %s: %w", envelope.Name, err)
-		}
 
 		sum := sha256.Sum256(jcsBytes)
 		pin := ToolPin{

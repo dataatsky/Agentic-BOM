@@ -167,6 +167,9 @@ func VerifyA2ACardJWS(rawCard []byte, pub crypto.PublicKey) (canonicalBytes []by
 		return jcsBytes, "verified", nil
 	}
 
+	if _, err := canon.DecodeStrictJSON(rawCard); err != nil {
+		return nil, "invalid", fmt.Errorf("strict json decode A2A agent card: %w", err)
+	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(rawCard, &obj); err != nil {
 		return nil, "invalid", fmt.Errorf("unmarshal A2A agent card: %w", err)
@@ -313,6 +316,9 @@ func SignA2ACardES384(rawCard []byte, priv *ecdsa.PrivateKey, keyID string) ([]b
 }
 
 func stripAndCanonicalizeA2ACard(rawCard []byte) (map[string]json.RawMessage, []byte, error) {
+	if _, err := canon.DecodeStrictJSON(rawCard); err != nil {
+		return nil, nil, fmt.Errorf("strict json decode A2A agent card: %w", err)
+	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(rawCard, &obj); err != nil {
 		return nil, nil, err
@@ -334,11 +340,24 @@ func verifyJWSSigningInput(b64Protected, signingInput, b64Sig string, pub crypto
 	if err != nil {
 		return fmt.Errorf("decode JWS protected header: %w", err)
 	}
+	if _, err := canon.DecodeStrictJSON(hdrBytes); err != nil {
+		return fmt.Errorf("strict json decode JWS protected header: %w", err)
+	}
 	var hdr struct {
-		Alg string `json:"alg"`
+		Alg  string   `json:"alg"`
+		Crit []string `json:"crit"`
+		B64  *bool    `json:"b64"`
 	}
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
 		return fmt.Errorf("parse JWS protected header: %w", err)
+	}
+	// RFC 7515 §4.1.11: Reject JWS containing critical header extensions not understood by verifier.
+	if len(hdr.Crit) > 0 {
+		return fmt.Errorf("unsupported JWS critical header extensions: %v", hdr.Crit)
+	}
+	// RFC 7797: Reject unencoded payload ("b64": false) to prevent signing-input confusion.
+	if hdr.B64 != nil && !*hdr.B64 {
+		return errors.New("unsupported JWS b64=false unencoded payload")
 	}
 	sigBytes, err := base64.RawURLEncoding.DecodeString(b64Sig)
 	if err != nil {

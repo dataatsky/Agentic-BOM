@@ -25,6 +25,12 @@ type Result struct {
 
 // Compare evaluates authority and integrity drift between a base AgBOM and a PR head AgBOM.
 func Compare(base, head *bom.BOM) Result {
+	if base == nil {
+		base = &bom.BOM{}
+	}
+	if head == nil {
+		head = &bom.BOM{}
+	}
 	baseSvcs := map[string]*bom.Component{}
 	baseModels := map[string]*bom.Component{}
 	baseData := map[string]*bom.Component{}

@@ -100,4 +100,9 @@ func TestDiffEndpointTransportPromptRemovalAndTokenPassthroughDeletion(t *testin
 	if !strings.Contains(string(sarifBytes), `"version": "2.1.0"`) || !strings.Contains(string(sarifBytes), "ENDPOINT_CHANGED") {
 		t.Fatalf("invalid SARIF diff output: %s", string(sarifBytes))
 	}
+
+	// Nil BOM inputs must not panic.
+	if nilRes := Compare(nil, nil); nilRes.ExitCode != 0 {
+		t.Fatalf("expected Compare(nil, nil) exit 0, got %d", nilRes.ExitCode)
+	}
 }

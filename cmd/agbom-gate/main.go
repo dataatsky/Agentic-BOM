@@ -359,14 +359,14 @@ func runScan(args []string, stdout, stderr io.Writer) int {
 			{Name: bom.PropToolsListSHA256, Value: compHash},
 			{Name: bom.PropToolPinsJSON, Value: string(pinsJSON)},
 		}
-		if len(snap.Prompts) > 0 {
+		if snap.HasPromptsCap || len(snap.Prompts) > 0 {
 			pHash, _, err := canon.HashPromptsSet(snap.Prompts)
 			if err != nil {
 				return errOut(stderr, "canonical prompt hashing failed: %v", err)
 			}
 			props = append(props, bom.Property{Name: bom.PropPromptsListSHA256, Value: pHash})
 		}
-		if len(snap.Resources) > 0 {
+		if snap.HasResourcesCap || len(snap.Resources) > 0 {
 			rHash, _, err := canon.HashResourcesSet(snap.Resources)
 			if err != nil {
 				return errOut(stderr, "canonical resource hashing failed: %v", err)
@@ -498,14 +498,14 @@ func runScan(args []string, stdout, stderr io.Writer) int {
 				}
 				c.SetProperty(bom.PropToolsListSHA256, compHash)
 				c.SetProperty(bom.PropToolPinsJSON, string(pinsJSON))
-				if len(snap.Prompts) > 0 {
+				if snap.HasPromptsCap || len(snap.Prompts) > 0 {
 					pHash, _, err := canon.HashPromptsSet(snap.Prompts)
 					if err != nil {
 						return errOut(stderr, "hash probed prompts for %q: %v", c.Name, err)
 					}
 					c.SetProperty(bom.PropPromptsListSHA256, pHash)
 				}
-				if len(snap.Resources) > 0 {
+				if snap.HasResourcesCap || len(snap.Resources) > 0 {
 					rHash, _, err := canon.HashResourcesSet(snap.Resources)
 					if err != nil {
 						return errOut(stderr, "hash probed resources for %q: %v", c.Name, err)
@@ -946,10 +946,19 @@ func runProxy(args []string, stderr io.Writer) int {
 	if _, err := verifySignedBytesErr(agbomBytes, *sigPath, *pubKeyPath); err != nil {
 		return errOut(stderr, "FAIL-CLOSED BOOT ABORT: %v", err)
 	}
+	if _, err := canon.DecodeStrictJSON(agbomBytes); err != nil {
+		return errOut(stderr, "FAIL-CLOSED BOOT ABORT: strict json validation failed: %v", err)
+	}
 
 	var doc bom.BOM
 	if err := json.Unmarshal(agbomBytes, &doc); err != nil {
 		return errOut(stderr, "parse agbom json: %v", err)
+	}
+	if issues := bom.ValidateBOM(&doc); len(issues) > 0 {
+		for _, iss := range issues {
+			_, _ = fmt.Fprintf(stderr, "[BOOT VALIDATION] %s (%s): %s\n", iss.Code, iss.Target, iss.Message)
+		}
+		return errOut(stderr, "FAIL-CLOSED BOOT ABORT: invalid AgBOM (%d validation issue(s))", len(issues))
 	}
 	nhiPrincipal, _ := doc.GetMetadataProperty(bom.PropNHIPrincipal)
 
@@ -969,7 +978,18 @@ func runProxy(args []string, stderr io.Writer) int {
 		ep = strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
 	}
 	if ep != "" {
-		logger.WithSink(telemetry.NewOTLPExporter(ep, "agbom-gate"))
+		var otlpClient *http.Client
+		if *tlsCA != "" || *tlsCert != "" {
+			if c, err := mcpclient.BuildHTTPClient(mcpclient.HTTPConfig{
+				TLSCertPath: *tlsCert,
+				TLSKeyPath:  *tlsKey,
+				TLSCAPath:   *tlsCA,
+				Timeout:     3 * time.Second,
+			}); err == nil {
+				otlpClient = c
+			}
+		}
+		logger.WithSink(telemetry.NewOTLPExporterWithClient(ep, "agbom-gate", otlpClient))
 		defer func() { _ = logger.Close() }()
 	}
 
@@ -1101,6 +1121,19 @@ func runProxy(args []string, stderr io.Writer) int {
 		_ = upIn.Close()
 		mcpclient.KillProcessGroup(cmd)
 		_ = cmd.Wait()
+	}()
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
+	doneServe := make(chan struct{})
+	defer close(doneServe)
+	go func() {
+		select {
+		case <-sigCtx.Done():
+			_ = upIn.Close()
+			mcpclient.KillProcessGroup(cmd)
+		case <-doneServe:
+		}
 	}()
 
 	if err := qp.Serve(os.Stdin, os.Stdout, upIn, upOut); err != nil {
@@ -1270,6 +1303,9 @@ func verifySignedBytesErr(agbomBytes []byte, sigPath, pubKeyPath string) (*bom.D
 	var env bom.DSSEEnvelope
 	if err := json.Unmarshal(sigBytes, &env); err != nil {
 		return nil, fmt.Errorf("parse dsse envelope: %w", err)
+	}
+	if env.PayloadType != bom.PayloadTypeCycloneDX {
+		return nil, fmt.Errorf("unexpected dsse payloadType %q (expected %q)", env.PayloadType, bom.PayloadTypeCycloneDX)
 	}
 	if err := bom.VerifyEnvelopeAnyKey(&env, agbomBytes, pubKey); err != nil {
 		return nil, err

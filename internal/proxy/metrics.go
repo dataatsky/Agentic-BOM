@@ -40,37 +40,37 @@ func WritePrometheusMetrics(w io.Writer, snapshots []ServerMetrics) {
 			if m.State == st {
 				v = 1
 			}
-			_, _ = fmt.Fprintf(w, "agbom_server_state{server=%q,state=%q} %d\n", lbl, string(st), v)
+			_, _ = fmt.Fprintf(w, "agbom_server_state{server=\"%s\",state=\"%s\"} %d\n", lbl, escapePromLabel(string(st)), v)
 		}
 	}
 
 	_, _ = fmt.Fprintln(w, "# HELP agbom_tool_calls_allowed_total Total tools/call requests authorized by the signed AgBOM.")
 	_, _ = fmt.Fprintln(w, "# TYPE agbom_tool_calls_allowed_total counter")
 	for _, m := range sorted {
-		_, _ = fmt.Fprintf(w, "agbom_tool_calls_allowed_total{server=%q} %d\n", escapePromLabel(m.ServerName), m.CallsAllowed)
+		_, _ = fmt.Fprintf(w, "agbom_tool_calls_allowed_total{server=\"%s\"} %d\n", escapePromLabel(m.ServerName), m.CallsAllowed)
 	}
 
 	_, _ = fmt.Fprintln(w, "# HELP agbom_tool_calls_blocked_total Total tools/call requests blocked by agbom-gate.")
 	_, _ = fmt.Fprintln(w, "# TYPE agbom_tool_calls_blocked_total counter")
 	for _, m := range sorted {
 		lbl := escapePromLabel(m.ServerName)
-		_, _ = fmt.Fprintf(w, "agbom_tool_calls_blocked_total{server=%q,reason=\"not_allowed\"} %d\n", lbl, m.CallsBlockedNotAllowed)
-		_, _ = fmt.Fprintf(w, "agbom_tool_calls_blocked_total{server=%q,reason=\"step_up_denied\"} %d\n", lbl, m.CallsBlockedStepUp)
-		_, _ = fmt.Fprintf(w, "agbom_tool_calls_blocked_total{server=%q,reason=\"schema_violation\"} %d\n", lbl, m.CallsBlockedSchema)
-		_, _ = fmt.Fprintf(w, "agbom_tool_calls_blocked_total{server=%q,reason=\"quarantined\"} %d\n", lbl, m.CallsBlockedQuarantined)
-		_, _ = fmt.Fprintf(w, "agbom_tool_calls_blocked_total{server=%q,reason=\"unverified\"} %d\n", lbl, m.CallsBlockedUnverified)
+		_, _ = fmt.Fprintf(w, "agbom_tool_calls_blocked_total{server=\"%s\",reason=\"not_allowed\"} %d\n", lbl, m.CallsBlockedNotAllowed)
+		_, _ = fmt.Fprintf(w, "agbom_tool_calls_blocked_total{server=\"%s\",reason=\"step_up_denied\"} %d\n", lbl, m.CallsBlockedStepUp)
+		_, _ = fmt.Fprintf(w, "agbom_tool_calls_blocked_total{server=\"%s\",reason=\"schema_violation\"} %d\n", lbl, m.CallsBlockedSchema)
+		_, _ = fmt.Fprintf(w, "agbom_tool_calls_blocked_total{server=\"%s\",reason=\"quarantined\"} %d\n", lbl, m.CallsBlockedQuarantined)
+		_, _ = fmt.Fprintf(w, "agbom_tool_calls_blocked_total{server=\"%s\",reason=\"unverified\"} %d\n", lbl, m.CallsBlockedUnverified)
 	}
 
 	_, _ = fmt.Fprintln(w, "# HELP agbom_step_up_approved_total Total step-up gated tools/call requests approved by HITL webhook.")
 	_, _ = fmt.Fprintln(w, "# TYPE agbom_step_up_approved_total counter")
 	for _, m := range sorted {
-		_, _ = fmt.Fprintf(w, "agbom_step_up_approved_total{server=%q} %d\n", escapePromLabel(m.ServerName), m.StepUpApproved)
+		_, _ = fmt.Fprintf(w, "agbom_step_up_approved_total{server=\"%s\"} %d\n", escapePromLabel(m.ServerName), m.StepUpApproved)
 	}
 
 	_, _ = fmt.Fprintln(w, "# HELP agbom_quarantines_total Total fail-closed quarantine transitions triggered by hash or protocol drift.")
 	_, _ = fmt.Fprintln(w, "# TYPE agbom_quarantines_total counter")
 	for _, m := range sorted {
-		_, _ = fmt.Fprintf(w, "agbom_quarantines_total{server=%q} %d\n", escapePromLabel(m.ServerName), m.Quarantines)
+		_, _ = fmt.Fprintf(w, "agbom_quarantines_total{server=\"%s\"} %d\n", escapePromLabel(m.ServerName), m.Quarantines)
 	}
 }
 
