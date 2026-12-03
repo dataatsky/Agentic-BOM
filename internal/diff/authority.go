@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -10,16 +11,16 @@ import (
 )
 
 type Change struct {
-	Severity string // CRITICAL, HIGH, MEDIUM, INFO
-	Server   string
-	Code     string
-	Summary  string
+	Severity string `json:"severity"` // CRITICAL, HIGH, MEDIUM, INFO
+	Server   string `json:"server"`
+	Code     string `json:"code"`
+	Summary  string `json:"summary"`
 }
 
 type Result struct {
-	ExitCode int // 0 = pass, 2 = security review required
-	Changes  []Change
-	Markdown string
+	ExitCode int      `json:"exit_code"` // 0 = pass, 2 = security review required
+	Changes  []Change `json:"changes"`
+	Markdown string   `json:"markdown,omitempty"`
 }
 
 // Compare evaluates authority and integrity drift between a base AgBOM and a PR head AgBOM.
@@ -61,14 +62,19 @@ func Compare(base, head *bom.BOM) Result {
 		hSvc, inHead := headSvcs[name]
 
 		if !inBase && inHead {
+			sev := "HIGH"
 			code := "NEW_MCP_SERVER"
 			summary := fmt.Sprintf("New MCP service %q added to AgBOM", name)
 			if proto, _ := hSvc.GetProperty(bom.PropProtocol); strings.HasPrefix(proto, "a2a/") {
 				code = "NEW_A2A_AGENT"
 				summary = fmt.Sprintf("New A2A peer agent %q added to AgBOM", name)
+				if jwsStatus, ok := hSvc.GetProperty(bom.PropA2AJWSStatus); ok && jwsStatus != "verified" {
+					sev = "CRITICAL"
+					summary = fmt.Sprintf("New A2A peer agent %q added with unverified JWS status %q", name, jwsStatus)
+				}
 			}
 			changes = append(changes, Change{
-				Severity: "HIGH",
+				Severity: sev,
 				Server:   name,
 				Code:     code,
 				Summary:  summary,
@@ -185,15 +191,38 @@ func Compare(base, head *bom.BOM) Result {
 			})
 		}
 
-		// 4. Check token passthrough regression.
+		// 4. Check token passthrough regression (including property removal).
 		bPT, _ := bSvc.GetProperty(bom.PropTokenPassthru)
 		hPT, hasHPT := hSvc.GetProperty(bom.PropTokenPassthru)
-		if hasHPT && hPT != bPT && !strings.HasPrefix(strings.ToLower(hPT), "forbidden") {
+		if (hasHPT && hPT != bPT && !strings.HasPrefix(strings.ToLower(hPT), "forbidden")) ||
+			(!hasHPT && strings.HasPrefix(strings.ToLower(bPT), "forbidden")) {
 			changes = append(changes, Change{
 				Severity: "CRITICAL",
 				Server:   name,
 				Code:     "TOKEN_PASSTHROUGH_ENABLED",
 				Summary:  fmt.Sprintf("agbom:token_passthrough changed from %q to %q", bPT, hPT),
+			})
+		}
+
+		// 4b. Check upstream endpoint mutation and mTLS transport security downgrades.
+		bEndpoint, _ := bSvc.GetProperty(bom.PropEndpoint)
+		hEndpoint, _ := hSvc.GetProperty(bom.PropEndpoint)
+		if bEndpoint != "" && hEndpoint != "" && bEndpoint != hEndpoint {
+			changes = append(changes, Change{
+				Severity: "HIGH",
+				Server:   name,
+				Code:     "ENDPOINT_CHANGED",
+				Summary:  fmt.Sprintf("agbom:endpoint changed from %q to %q", bEndpoint, hEndpoint),
+			})
+		}
+		bTransport, _ := bSvc.GetProperty(bom.PropTransport)
+		hTransport, _ := hSvc.GetProperty(bom.PropTransport)
+		if strings.Contains(strings.ToLower(bTransport), "mtls") && !strings.Contains(strings.ToLower(hTransport), "mtls") {
+			changes = append(changes, Change{
+				Severity: "HIGH",
+				Server:   name,
+				Code:     "TRANSPORT_SECURITY_DOWNGRADE",
+				Summary:  fmt.Sprintf("agbom:transport downgraded from %q to %q (mTLS removed)", bTransport, hTransport),
 			})
 		}
 
@@ -239,6 +268,12 @@ func Compare(base, head *bom.BOM) Result {
 			continue
 		}
 		if inBase && !inHead {
+			changes = append(changes, Change{
+				Severity: "HIGH",
+				Server:   name,
+				Code:     "SYSTEM_PROMPT_REMOVED",
+				Summary:  fmt.Sprintf("Pinned system prompt / model component %q was removed from AgBOM", name),
+			})
 			continue
 		}
 		bMode, _ := bStore.GetProperty(bom.PropAccessMode)
@@ -267,6 +302,12 @@ func Compare(base, head *bom.BOM) Result {
 			continue
 		}
 		if inBase && !inHead {
+			changes = append(changes, Change{
+				Severity: "HIGH",
+				Server:   name,
+				Code:     "SYSTEM_PROMPT_REMOVED",
+				Summary:  fmt.Sprintf("Pinned system prompt / model component %q was removed from AgBOM", name),
+			})
 			continue
 		}
 		bPrompt, _ := bMod.GetProperty(bom.PropSystemPromptSHA256)
@@ -365,4 +406,73 @@ func renderMarkdown(changes []Change, exitCode int) string {
 		fmt.Fprintf(&b, "| **%s** | `%s` | `%s` | %s |\n", c.Severity, c.Server, c.Code, c.Summary)
 	}
 	return b.String()
+}
+
+// JSON renders the authority diff result as formatted JSON.
+func (r Result) JSON() ([]byte, error) {
+	payload := struct {
+		Status   string   `json:"status"`
+		ExitCode int      `json:"exit_code"`
+		Changes  []Change `json:"changes"`
+	}{
+		Status:   "PASS",
+		ExitCode: r.ExitCode,
+		Changes:  r.Changes,
+	}
+	if r.ExitCode != 0 {
+		payload.Status = "SECURITY_REVIEW_REQUIRED"
+	}
+	if payload.Changes == nil {
+		payload.Changes = []Change{}
+	}
+	return json.MarshalIndent(payload, "", "  ")
+}
+
+// SARIF renders the authority diff result in SARIF 2.1.0 format for GitHub Code Scanning & SIEMs.
+func (r Result) SARIF(artifactURI string) ([]byte, error) {
+	if artifactURI == "" {
+		artifactURI = "agbom.json"
+	}
+	results := make([]map[string]any, 0, len(r.Changes))
+	for _, c := range r.Changes {
+		level := "note"
+		switch c.Severity {
+		case "CRITICAL", "HIGH":
+			level = "error"
+		case "MEDIUM":
+			level = "warning"
+		}
+		results = append(results, map[string]any{
+			"ruleId": c.Code,
+			"level":  level,
+			"message": map[string]any{
+				"text": fmt.Sprintf("[%s] %s: %s", c.Severity, c.Server, c.Summary),
+			},
+			"locations": []map[string]any{
+				{
+					"physicalLocation": map[string]any{
+						"artifactLocation": map[string]any{
+							"uri": artifactURI,
+						},
+					},
+				},
+			},
+		})
+	}
+	sarifDoc := map[string]any{
+		"$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+		"version": "2.1.0",
+		"runs": []map[string]any{
+			{
+				"tool": map[string]any{
+					"driver": map[string]any{
+						"name":           "agbom-gate",
+						"informationUri": "https://github.com/dataatsky/Agentic-BOM",
+					},
+				},
+				"results": results,
+			},
+		},
+	}
+	return json.MarshalIndent(sarifDoc, "", "  ")
 }

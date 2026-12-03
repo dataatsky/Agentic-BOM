@@ -13,6 +13,7 @@ type ACSEvent struct {
 	EventType    string   `json:"event_type"` // agbom/snapshot, agbom/quarantined, agbom/tool_blocked
 	Severity     string   `json:"severity"`   // INFO, WARN, CRITICAL
 	ServerName   string   `json:"server_name"`
+	Surface      string   `json:"surface,omitempty"` // tools, prompts, resources
 	NHIPrincipal string   `json:"nhi_principal,omitempty"`
 	TraceParent  string   `json:"traceparent,omitempty"`
 	ExpectedHash string   `json:"expected_hash,omitempty"`

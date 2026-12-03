@@ -2,14 +2,26 @@ package mcpclient
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os/exec"
+	"strconv"
+	"strings"
+	"time"
 )
 
-const MaxPaginationPages = 50
+const (
+	MaxPaginationPages      = 50
+	defaultStdioScanTimeout = 30 * time.Second
+)
+
+type rpcNotification struct {
+	JSONRPC string `json:"jsonrpc"`
+	Method  string `json:"method"`
+}
 
 type rpcRequest struct {
 	JSONRPC string `json:"jsonrpc"`
@@ -71,8 +83,18 @@ func FetchToolsStdio(command string, args []string) ([]json.RawMessage, error) {
 
 // FetchSnapshotStdio launches a stdio MCP server, completes initialize, and retrieves
 // tools/list plus optional prompts/list and resources/list when advertised in capabilities.
+// It enforces a default 30-second scan timeout so hung servers cannot stall scans indefinitely.
 func FetchSnapshotStdio(command string, args []string) (*ServerSnapshot, error) {
-	cmd := exec.Command(command, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultStdioScanTimeout)
+	defer cancel()
+	return FetchSnapshotStdioContext(ctx, command, args)
+}
+
+// FetchSnapshotStdioContext launches a stdio MCP server under ctx, completes the MCP
+// initialize + notifications/initialized handshake, and fetches tools/prompts/resources.
+func FetchSnapshotStdioContext(ctx context.Context, command string, args []string) (*ServerSnapshot, error) {
+	cmd := exec.CommandContext(ctx, command, args...)
+	ConfigureProcessGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("stdin pipe: %w", err)
@@ -84,15 +106,29 @@ func FetchSnapshotStdio(command string, args []string) (*ServerSnapshot, error) 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start mcp server: %w", err)
 	}
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = stdin.Close()
+			KillProcessGroup(cmd)
+		case <-done:
+		}
+	}()
+
 	defer func() {
 		_ = stdin.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
+		KillProcessGroup(cmd)
 		_ = cmd.Wait()
 	}()
 
-	return FetchSnapshotOverPipes(stdin, stdout)
+	snap, err := FetchSnapshotOverPipes(stdin, stdout)
+	if err != nil && ctx.Err() != nil {
+		return nil, fmt.Errorf("stdio MCP scan timed out or cancelled: %w", ctx.Err())
+	}
+	return snap, err
 }
 
 // FetchToolsOverPipes performs initialize + paginated tools/list over arbitrary streams.
@@ -130,6 +166,10 @@ func FetchSnapshotOverPipes(w io.Writer, r io.Reader) (*ServerSnapshot, error) {
 			if len(resp.ID) == 0 || string(resp.ID) == "null" {
 				continue
 			}
+			// Ignore out-of-order responses whose ID doesn't match this request.
+			if strings.TrimSpace(string(resp.ID)) != strconv.Itoa(req.ID) {
+				continue
+			}
 			if resp.Error != nil {
 				return nil, resp.Error
 			}
@@ -149,7 +189,7 @@ func FetchSnapshotOverPipes(w io.Writer, r io.Reader) (*ServerSnapshot, error) {
 		Params: map[string]any{
 			"protocolVersion": "2026-07-28",
 			"capabilities":    map[string]any{},
-			"clientInfo":      map[string]any{"name": "agbom-gate-scanner", "version": "0.2.0"},
+			"clientInfo":      map[string]any{"name": "agbom-gate-scanner", "version": "0.3.0"},
 		},
 	})
 	if err != nil {
@@ -158,10 +198,18 @@ func FetchSnapshotOverPipes(w io.Writer, r io.Reader) (*ServerSnapshot, error) {
 	var initCaps initCapabilitiesResult
 	_ = json.Unmarshal(initResp.Result, &initCaps)
 
+	// 1b. Complete MCP initialization handshake with notifications/initialized.
+	if notifBytes, mErr := json.Marshal(rpcNotification{JSONRPC: "2.0", Method: "notifications/initialized"}); mErr == nil {
+		if _, wErr := w.Write(append(notifBytes, '\n')); wErr != nil {
+			return nil, fmt.Errorf("send notifications/initialized: %w", wErr)
+		}
+	}
+
 	reqID := 2
 	fetchPaginated := func(method, listField string) ([]json.RawMessage, error) {
-		var all []json.RawMessage
+		all := make([]json.RawMessage, 0)
 		var cursor string
+		seenCursors := make(map[string]struct{})
 		for page := 0; page < MaxPaginationPages; page++ {
 			params := map[string]any{}
 			if cursor != "" {
@@ -195,6 +243,10 @@ func FetchSnapshotOverPipes(w io.Writer, r io.Reader) (*ServerSnapshot, error) {
 			if nextCursor == "" {
 				return all, nil
 			}
+			if _, loop := seenCursors[nextCursor]; loop {
+				return nil, fmt.Errorf("%s pagination cursor loop detected (%q)", method, nextCursor)
+			}
+			seenCursors[nextCursor] = struct{}{}
 			cursor = nextCursor
 		}
 		return nil, fmt.Errorf("%s exceeded max pagination limit (%d pages)", method, MaxPaginationPages)

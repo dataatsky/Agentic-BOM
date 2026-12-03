@@ -26,11 +26,15 @@ COPY go.mod ./
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 
-# Build a statically linked, stripped Linux binary.
+# Build a statically linked, stripped Linux binary with embedded version metadata.
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
+ARG VERSION=0.3.0
+ARG COMMIT=none
+ARG BUILD_DATE=unknown
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -buildvcs=false -trimpath -ldflags="-s -w" \
+    go build -buildvcs=false -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
     -o /out/agbom-gate ./cmd/agbom-gate
 
 # Minimal distroless runtime image (non-root UID 65532, includes CA roots).

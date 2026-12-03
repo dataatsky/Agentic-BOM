@@ -76,21 +76,23 @@ type QuarantineProxy struct {
 	stepUpApproved          atomic.Uint64
 	quarantines             atomic.Uint64
 
-	stateMu         sync.Mutex
-	state           State
-	pinnedSchemas   map[string]*CompiledSchema
-	verifyMu        sync.Mutex
-	clientWriteMu   sync.Mutex
-	clientWrite     io.Writer
-	upstreamWriteMu sync.Mutex
-	upstreamWrite   io.Writer
-	pendingMu       sync.Mutex
-	pending         map[string]chan rpcMsg
-	upstreamIDSeq   uint64
-	upClosed        chan struct{}
-	upCloseOnce     sync.Once
-	quarantinedCh   chan struct{}
-	quarantineOnce  sync.Once
+	stateMu           sync.Mutex
+	state             State
+	promptsVerified   bool
+	resourcesVerified bool
+	pinnedSchemas     map[string]*CompiledSchema
+	verifyMu          sync.Mutex
+	clientWriteMu     sync.Mutex
+	clientWrite       io.Writer
+	upstreamWriteMu   sync.Mutex
+	upstreamWrite     io.Writer
+	pendingMu         sync.Mutex
+	pending           map[string]chan rpcMsg
+	upstreamIDSeq     uint64
+	upClosed          chan struct{}
+	upCloseOnce       sync.Once
+	quarantinedCh     chan struct{}
+	quarantineOnce    sync.Once
 }
 
 func NewQuarantineProxy(svc *bom.Component, logger *telemetry.Logger) (*QuarantineProxy, error) {
@@ -441,6 +443,30 @@ func (p *QuarantineProxy) handleClientMessage(msg rpcMsg) {
 			Result:  resBytes,
 		})
 
+	case "prompts/get":
+		if code, errMsg, ok := p.AuthorizePromptAccess(""); !ok {
+			p.replyError(msg.ID, code, errMsg)
+			return
+		}
+		resp, err := p.callUpstream(msg)
+		if err != nil {
+			p.replyError(msg.ID, -32603, err.Error())
+			return
+		}
+		p.writeClient(resp)
+
+	case "resources/read", "resources/subscribe":
+		if code, errMsg, ok := p.AuthorizeResourceAccess(""); !ok {
+			p.replyError(msg.ID, code, errMsg)
+			return
+		}
+		resp, err := p.callUpstream(msg)
+		if err != nil {
+			p.replyError(msg.ID, -32603, err.Error())
+			return
+		}
+		p.writeClient(resp)
+
 	case "tools/call":
 		cleanParams, code, errMsg, ok := p.AuthorizeToolCall(context.Background(), msg.Params, "")
 		if !ok {
@@ -463,6 +489,60 @@ func (p *QuarantineProxy) handleClientMessage(msg rpcMsg) {
 		}
 		p.writeClient(resp)
 	}
+}
+
+// AuthorizePromptAccess enforces fail-closed verification before prompts/get when
+// agbom:prompts_list_sha256 is pinned in the signed AgBOM.
+func (p *QuarantineProxy) AuthorizePromptAccess(traceParent string) (errCode int, errMsg string, ok bool) {
+	p.stateMu.Lock()
+	st := p.state
+	verified := p.promptsVerified
+	nhi := p.nhiPrincipal
+	p.stateMu.Unlock()
+
+	if st == StateQuarantined {
+		return ErrCodeQuarantined, "MCP_SERVER_QUARANTINED_HASH_MISMATCH", false
+	}
+	if p.HasPinnedPrompts() && !verified {
+		p.logger.Emit(telemetry.ACSEvent{
+			EventType:    "agbom/tool_blocked",
+			Severity:     "WARN",
+			ServerName:   p.serverName,
+			Surface:      "prompts",
+			NHIPrincipal: nhi,
+			TraceParent:  traceParent,
+			Reason:       "prompts/get blocked prior to prompts/list verification",
+		})
+		return ErrCodeToolBlocked, "MCP_PROMPTS_NOT_VERIFIED: run prompts/list verification first", false
+	}
+	return 0, "", true
+}
+
+// AuthorizeResourceAccess enforces fail-closed verification before resources/read or resources/subscribe
+// when agbom:resources_list_sha256 is pinned in the signed AgBOM.
+func (p *QuarantineProxy) AuthorizeResourceAccess(traceParent string) (errCode int, errMsg string, ok bool) {
+	p.stateMu.Lock()
+	st := p.state
+	verified := p.resourcesVerified
+	nhi := p.nhiPrincipal
+	p.stateMu.Unlock()
+
+	if st == StateQuarantined {
+		return ErrCodeQuarantined, "MCP_SERVER_QUARANTINED_HASH_MISMATCH", false
+	}
+	if p.HasPinnedResources() && !verified {
+		p.logger.Emit(telemetry.ACSEvent{
+			EventType:    "agbom/tool_blocked",
+			Severity:     "WARN",
+			ServerName:   p.serverName,
+			Surface:      "resources",
+			NHIPrincipal: nhi,
+			TraceParent:  traceParent,
+			Reason:       "resources/read blocked prior to resources/list verification",
+		})
+		return ErrCodeToolBlocked, "MCP_RESOURCES_NOT_VERIFIED: run resources/list verification first", false
+	}
+	return 0, "", true
 }
 
 // AuthorizeToolCall enforces ACTIVE state, strict duplicate-key-free params decoding,
@@ -620,8 +700,9 @@ func (p *QuarantineProxy) isToolAllowed(name string) bool {
 
 func (p *QuarantineProxy) verifyAndFilterTools() ([]json.RawMessage, error) {
 	return p.VerifyWithFetcher("", func() ([]json.RawMessage, error) {
-		var allTools []json.RawMessage
+		allTools := make([]json.RawMessage, 0)
 		var cursor string
+		seenCursors := make(map[string]struct{})
 		completed := false
 		for page := 0; page < MaxPages; page++ {
 			paramsBytes := []byte("{}")
@@ -651,6 +732,10 @@ func (p *QuarantineProxy) verifyAndFilterTools() ([]json.RawMessage, error) {
 				completed = true
 				break
 			}
+			if _, loop := seenCursors[listRes.NextCursor]; loop {
+				return nil, fmt.Errorf("tools/list pagination cursor loop detected (%q)", listRes.NextCursor)
+			}
+			seenCursors[listRes.NextCursor] = struct{}{}
 			cursor = listRes.NextCursor
 		}
 		if !completed {
@@ -721,6 +806,7 @@ func (p *QuarantineProxy) VerifyWithFetcher(traceParent string, fetch func() ([]
 		EventType:    "agbom/snapshot",
 		Severity:     "INFO",
 		ServerName:   p.serverName,
+		Surface:      "tools",
 		NHIPrincipal: p.getNHIPrincipal(),
 		TraceParent:  traceParent,
 		ExpectedHash: p.expectedHash,
@@ -786,8 +872,9 @@ func (p *QuarantineProxy) verifyResourcesStdio() ([]json.RawMessage, error) {
 }
 
 func (p *QuarantineProxy) fetchStdioPaginated(method, listField string) ([]json.RawMessage, error) {
-	var all []json.RawMessage
+	all := make([]json.RawMessage, 0)
 	var cursor string
+	seenCursors := make(map[string]struct{})
 	completed := false
 	for page := 0; page < MaxPages; page++ {
 		paramsBytes := []byte("{}")
@@ -824,6 +911,10 @@ func (p *QuarantineProxy) fetchStdioPaginated(method, listField string) ([]json.
 			completed = true
 			break
 		}
+		if _, loop := seenCursors[nextCursor]; loop {
+			return nil, fmt.Errorf("%s pagination cursor loop detected (%q)", method, nextCursor)
+		}
+		seenCursors[nextCursor] = struct{}{}
 		cursor = nextCursor
 	}
 	if !completed {
@@ -835,17 +926,31 @@ func (p *QuarantineProxy) fetchStdioPaginated(method, listField string) ([]json.
 // VerifyPromptsWithFetcher verifies an MCP prompts/list response against agbom:prompts_list_sha256
 // when pinned, permanently quarantining the server on any canonical SHA-256 mismatch.
 func (p *QuarantineProxy) VerifyPromptsWithFetcher(traceParent string, fetch func() ([]json.RawMessage, error)) ([]json.RawMessage, error) {
-	return p.verifyPinnedCollection(traceParent, "prompts/list", p.expectedPromptsHash, canon.HashPromptsSet, fetch)
+	items, err := p.verifyPinnedCollection(traceParent, "prompts/list", "prompts", p.expectedPromptsHash, canon.HashPromptsSet, fetch)
+	if err != nil {
+		return nil, err
+	}
+	p.stateMu.Lock()
+	p.promptsVerified = true
+	p.stateMu.Unlock()
+	return items, nil
 }
 
 // VerifyResourcesWithFetcher verifies an MCP resources/list response against agbom:resources_list_sha256
 // when pinned, permanently quarantining the server on any canonical SHA-256 mismatch.
 func (p *QuarantineProxy) VerifyResourcesWithFetcher(traceParent string, fetch func() ([]json.RawMessage, error)) ([]json.RawMessage, error) {
-	return p.verifyPinnedCollection(traceParent, "resources/list", p.expectedResourcesHash, canon.HashResourcesSet, fetch)
+	items, err := p.verifyPinnedCollection(traceParent, "resources/list", "resources", p.expectedResourcesHash, canon.HashResourcesSet, fetch)
+	if err != nil {
+		return nil, err
+	}
+	p.stateMu.Lock()
+	p.resourcesVerified = true
+	p.stateMu.Unlock()
+	return items, nil
 }
 
 func (p *QuarantineProxy) verifyPinnedCollection(
-	traceParent, method, expectedHash string,
+	traceParent, method, surface, expectedHash string,
 	hashFn func([]json.RawMessage) (string, []canon.ToolPin, error),
 	fetch func() ([]json.RawMessage, error),
 ) ([]json.RawMessage, error) {
@@ -858,33 +963,49 @@ func (p *QuarantineProxy) verifyPinnedCollection(
 	items, err := fetch()
 	if err != nil {
 		if expectedHash != "" {
-			p.quarantineWithExpected(expectedHash, "", nil, "", err.Error(), traceParent)
+			p.quarantineWithSurface(surface, expectedHash, "", nil, "", err.Error(), traceParent)
 		}
 		return nil, err
+	}
+	if items == nil {
+		items = make([]json.RawMessage, 0)
 	}
 	if expectedHash == "" {
 		return items, nil
 	}
 	obsHash, _, err := hashFn(items)
 	if err != nil {
-		p.quarantineWithExpected(expectedHash, "", nil, "", fmt.Sprintf("%s hash error: %v", method, err), traceParent)
+		p.quarantineWithSurface(surface, expectedHash, "", nil, "", fmt.Sprintf("%s hash error: %v", method, err), traceParent)
 		return nil, err
 	}
 	if obsHash != expectedHash {
 		reason := fmt.Sprintf("%s SHA-256 mismatch against signed AgBOM", method)
-		p.quarantineWithExpected(expectedHash, obsHash, nil, "", reason, traceParent)
+		p.quarantineWithSurface(surface, expectedHash, obsHash, nil, "", reason, traceParent)
 		return nil, fmt.Errorf("%s hash mismatch: expected %s, got %s", method, expectedHash, obsHash)
 	}
+	p.logger.Emit(telemetry.ACSEvent{
+		EventType:    "agbom/snapshot",
+		Severity:     "INFO",
+		ServerName:   p.serverName,
+		Surface:      surface,
+		NHIPrincipal: p.getNHIPrincipal(),
+		TraceParent:  traceParent,
+		ExpectedHash: expectedHash,
+		ObservedHash: obsHash,
+		Reason:       fmt.Sprintf("%s verified against signed AgBOM", method),
+	})
 	return items, nil
 }
 
 func (p *QuarantineProxy) quarantine(observedHash string, drifted []string, redactedDiff, reason, traceParent string) {
-	p.quarantineWithExpected(p.expectedHash, observedHash, drifted, redactedDiff, reason, traceParent)
+	p.quarantineWithSurface("tools", p.expectedHash, observedHash, drifted, redactedDiff, reason, traceParent)
 }
 
-func (p *QuarantineProxy) quarantineWithExpected(expectedHash, observedHash string, drifted []string, redactedDiff, reason, traceParent string) {
+func (p *QuarantineProxy) quarantineWithSurface(surface, expectedHash, observedHash string, drifted []string, redactedDiff, reason, traceParent string) {
 	p.stateMu.Lock()
 	p.state = StateQuarantined
+	p.promptsVerified = false
+	p.resourcesVerified = false
 	nhi := p.nhiPrincipal
 	p.stateMu.Unlock()
 
@@ -897,6 +1018,7 @@ func (p *QuarantineProxy) quarantineWithExpected(expectedHash, observedHash stri
 		EventType:    "agbom/quarantined",
 		Severity:     "CRITICAL",
 		ServerName:   p.serverName,
+		Surface:      surface,
 		NHIPrincipal: nhi,
 		TraceParent:  traceParent,
 		ExpectedHash: expectedHash,
