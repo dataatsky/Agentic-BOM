@@ -78,4 +78,9 @@ func TestReconcileSurfaceAwarePromptsAndResourcesAndFormats(t *testing.T) {
 	if !strings.Contains(string(sarifBytes), `"version": "2.1.0"`) || !strings.Contains(string(sarifBytes), "RUNTIME_HASH_DRIFT") {
 		t.Fatalf("unexpected reconcile SARIF: %s", string(sarifBytes))
 	}
+
+	// Nil BOM input must not panic.
+	if nilRes := Reconcile(nil, nil); nilRes.ExitCode != 0 {
+		t.Fatalf("expected Reconcile(nil, nil) exit 0, got %d", nilRes.ExitCode)
+	}
 }

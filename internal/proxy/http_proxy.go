@@ -178,13 +178,18 @@ func (g *HTTPGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	trimmed := strings.TrimPrefix(r.URL.Path, "/mcp/")
-	serverName := strings.SplitN(strings.TrimPrefix(trimmed, "/"), "/", 2)[0]
-	if serverName == "" {
+	if !strings.HasPrefix(r.URL.Path, "/mcp/") {
 		w.WriteHeader(http.StatusNotFound)
-		writeHTTPRPCError(w, json.RawMessage("null"), ErrCodeToolBlocked, "UNDECLARED_MCP_SERVER: missing server name in /mcp/{server-name}")
+		writeHTTPRPCError(w, json.RawMessage("null"), ErrCodeToolBlocked, "UNDECLARED_MCP_SERVER: expected /mcp/{server-name}")
 		return
 	}
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/mcp/"), "/")
+	if trimmed == "" || strings.Contains(trimmed, "/") {
+		w.WriteHeader(http.StatusNotFound)
+		writeHTTPRPCError(w, json.RawMessage("null"), ErrCodeToolBlocked, "UNDECLARED_MCP_SERVER: expected exact /mcp/{server-name}")
+		return
+	}
+	serverName := trimmed
 	hp, ok := g.proxies[serverName]
 	if !ok {
 		g.logger.Emit(telemetry.ACSEvent{
@@ -284,13 +289,40 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	if msg.JSONRPC != "" && msg.JSONRPC != "2.0" {
+		w.WriteHeader(http.StatusBadRequest)
+		writeHTTPRPCError(w, safeErrorID(msg.ID), -32600, "invalid request: unsupported jsonrpc version")
+		return
+	}
+	if strings.TrimSpace(msg.Method) == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		writeHTTPRPCError(w, safeErrorID(msg.ID), -32600, "invalid request: missing method")
+		return
+	}
+
 	// Preserve per-client Mcp-Session-Id without clobbering concurrent sessions in multi-agent gateways.
+	// Never inherit another client's cached session ID on a fresh initialize request.
 	reqSessionID := r.Header.Get("Mcp-Session-Id")
-	if reqSessionID == "" {
+	if reqSessionID == "" && msg.Method != "initialize" {
 		reqSessionID = p.getSessionID()
 	}
 
 	if len(msg.ID) == 0 || string(msg.ID) == "null" {
+		// SECURITY: Only legitimate MCP notifications ("notifications/*") may be forwarded
+		// without an id. Reject notification-style tools/call, prompts/get, resources/read, etc.
+		if !strings.HasPrefix(msg.Method, "notifications/") {
+			p.core.logger.Emit(telemetry.ACSEvent{
+				EventType:    "agbom/tool_blocked",
+				Severity:     "WARN",
+				ServerName:   p.core.serverName,
+				NHIPrincipal: p.core.getNHIPrincipal(),
+				TraceParent:  traceParent,
+				Reason:       fmt.Sprintf("non-notification JSON-RPC method %q sent without id (rejected fail-closed)", msg.Method),
+			})
+			w.WriteHeader(http.StatusBadRequest)
+			writeHTTPRPCError(w, json.RawMessage("null"), -32600, "invalid request: non-notification method requires a non-null id")
+			return
+		}
 		if p.core.State() == StateQuarantined {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -300,6 +332,7 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -425,7 +458,11 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 		msg.Params = cleanParams
 		respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent, reqSessionID)
 		if err != nil {
-			writeHTTPRPCError(w, msg.ID, -32603, err.Error())
+			code := -32603
+			if p.core.State() == StateQuarantined {
+				code = ErrCodeQuarantined
+			}
+			writeHTTPRPCError(w, msg.ID, code, err.Error())
 			return
 		}
 		if sid != "" {
@@ -436,7 +473,11 @@ func (p *HTTPQuarantineProxy) handlePost(w http.ResponseWriter, r *http.Request,
 	default:
 		respMsg, sid, err := p.doUpstreamRPC(r.Context(), msg, traceParent, reqSessionID)
 		if err != nil {
-			writeHTTPRPCError(w, msg.ID, -32603, err.Error())
+			code := -32603
+			if p.core.State() == StateQuarantined {
+				code = ErrCodeQuarantined
+			}
+			writeHTTPRPCError(w, msg.ID, code, err.Error())
 			return
 		}
 		if sid != "" {
@@ -520,7 +561,7 @@ func (p *HTTPQuarantineProxy) handleSSE(w http.ResponseWriter, r *http.Request, 
 		dataLines = dataLines[:0]
 
 		var notif rpcMsg
-		if json.Unmarshal([]byte(payload), &notif) == nil {
+		if _, strictErr := canon.DecodeStrictJSON([]byte(payload)); strictErr == nil && json.Unmarshal([]byte(payload), &notif) == nil {
 			switch notif.Method {
 			case "notifications/tools/list_changed":
 				// CRITICAL: Intercept SSE list_changed; re-verify upstream tools/list before forwarding.
@@ -600,6 +641,7 @@ func (p *HTTPQuarantineProxy) handleDelete(w http.ResponseWriter, r *http.Reques
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	w.WriteHeader(resp.StatusCode)
 }
@@ -615,12 +657,12 @@ func (p *HTTPQuarantineProxy) verifyAndFilterHTTP(ctx context.Context, tracePare
 			if cursor != "" {
 				paramsBytes, _ = json.Marshal(map[string]any{"cursor": cursor})
 			}
-			respMsg, _, err := p.doUpstreamRPC(ctx, rpcMsg{
+			respMsg, _, err := p.doUpstreamRPCInternal(ctx, rpcMsg{
 				JSONRPC: "2.0",
 				ID:      p.nextReqID(),
 				Method:  "tools/list",
 				Params:  paramsBytes,
-			}, traceParent, sessionID)
+			}, traceParent, sessionID, false)
 			if err != nil {
 				return nil, fmt.Errorf("upstream tools/list error: %w", err)
 			}
@@ -674,12 +716,12 @@ func (p *HTTPQuarantineProxy) fetchHTTPPaginated(ctx context.Context, method, li
 		if cursor != "" {
 			paramsBytes, _ = json.Marshal(map[string]any{"cursor": cursor})
 		}
-		respMsg, _, err := p.doUpstreamRPC(ctx, rpcMsg{
+		respMsg, _, err := p.doUpstreamRPCInternal(ctx, rpcMsg{
 			JSONRPC: "2.0",
 			ID:      p.nextReqID(),
 			Method:  method,
 			Params:  paramsBytes,
-		}, traceParent, sessionID)
+		}, traceParent, sessionID, false)
 		if err != nil {
 			return nil, fmt.Errorf("upstream %s error: %w", method, err)
 		}
@@ -718,6 +760,10 @@ func (p *HTTPQuarantineProxy) fetchHTTPPaginated(ctx context.Context, method, li
 }
 
 func (p *HTTPQuarantineProxy) doUpstreamRPC(ctx context.Context, req rpcMsg, traceParent, sessionID string) (rpcMsg, string, error) {
+	return p.doUpstreamRPCInternal(ctx, req, traceParent, sessionID, true)
+}
+
+func (p *HTTPQuarantineProxy) doUpstreamRPCInternal(ctx context.Context, req rpcMsg, traceParent, sessionID string, reverifyNotifs bool) (rpcMsg, string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, p.cfg.EffectiveRPCTimeout())
 	defer cancel()
 
@@ -734,15 +780,40 @@ func (p *HTTPQuarantineProxy) doUpstreamRPC(ctx context.Context, req rpcMsg, tra
 	sid := resp.Header.Get("Mcp-Session-Id")
 	if sid != "" {
 		p.setSessionID(sid)
+		if sessionID == "" {
+			sessionID = sid
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return rpcMsg{}, sid, fmt.Errorf("upstream HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawErr)))
 	}
 
-	parsed, err := readProxyRPCFromHTTP(resp)
+	parsed, listChangedNotifs, err := readProxyRPCFromHTTP(resp)
 	if err != nil {
 		return rpcMsg{}, sid, err
+	}
+	if reverifyNotifs && len(listChangedNotifs) > 0 {
+		for _, nm := range listChangedNotifs {
+			switch nm {
+			case "notifications/tools/list_changed":
+				if _, vErr := p.verifyAndFilterHTTP(ctx, traceParent, sessionID); vErr != nil {
+					return rpcMsg{}, sid, fmt.Errorf("MCP_SERVER_QUARANTINED_HASH_MISMATCH: %w", vErr)
+				}
+			case "notifications/prompts/list_changed":
+				if p.core.HasPinnedPrompts() {
+					if _, vErr := p.verifyPromptsHTTP(ctx, traceParent, sessionID); vErr != nil {
+						return rpcMsg{}, sid, fmt.Errorf("MCP_SERVER_QUARANTINED_HASH_MISMATCH: %w", vErr)
+					}
+				}
+			case "notifications/resources/list_changed":
+				if p.core.HasPinnedResources() {
+					if _, vErr := p.verifyResourcesHTTP(ctx, traceParent, sessionID); vErr != nil {
+						return rpcMsg{}, sid, fmt.Errorf("MCP_SERVER_QUARANTINED_HASH_MISMATCH: %w", vErr)
+					}
+				}
+			}
+		}
 	}
 	return parsed, sid, nil
 }
@@ -778,12 +849,13 @@ func (p *HTTPQuarantineProxy) applyUpstreamAuth(ctx context.Context, req *http.R
 	return nil
 }
 
-func readProxyRPCFromHTTP(resp *http.Response) (rpcMsg, error) {
+func readProxyRPCFromHTTP(resp *http.Response) (rpcMsg, []string, error) {
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
 		var dataLines []string
+		var listChangedNotifs []string
 		flush := func() (rpcMsg, bool) {
 			if len(dataLines) == 0 {
 				return rpcMsg{}, false
@@ -791,16 +863,25 @@ func readProxyRPCFromHTTP(resp *http.Response) (rpcMsg, error) {
 			payload := strings.Join(dataLines, "\n")
 			dataLines = dataLines[:0]
 			var m rpcMsg
-			if json.Unmarshal([]byte(payload), &m) == nil && len(m.ID) > 0 && string(m.ID) != "null" {
-				return m, true
+			if json.Unmarshal([]byte(payload), &m) != nil {
+				return rpcMsg{}, false
 			}
-			return rpcMsg{}, false
+			if len(m.ID) == 0 || string(m.ID) == "null" {
+				switch m.Method {
+				case "notifications/tools/list_changed",
+					"notifications/prompts/list_changed",
+					"notifications/resources/list_changed":
+					listChangedNotifs = append(listChangedNotifs, m.Method)
+				}
+				return rpcMsg{}, false
+			}
+			return m, true
 		}
 		for scanner.Scan() {
 			line := scanner.Text()
 			if line == "" {
 				if m, ok := flush(); ok {
-					return m, nil
+					return m, listChangedNotifs, nil
 				}
 				continue
 			}
@@ -809,23 +890,23 @@ func readProxyRPCFromHTTP(resp *http.Response) (rpcMsg, error) {
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			return rpcMsg{}, err
+			return rpcMsg{}, listChangedNotifs, err
 		}
 		if m, ok := flush(); ok {
-			return m, nil
+			return m, listChangedNotifs, nil
 		}
-		return rpcMsg{}, io.EOF
+		return rpcMsg{}, listChangedNotifs, io.EOF
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if err != nil {
-		return rpcMsg{}, err
+		return rpcMsg{}, nil, err
 	}
 	var m rpcMsg
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return rpcMsg{}, fmt.Errorf("decode upstream json-rpc: %w", err)
+		return rpcMsg{}, nil, fmt.Errorf("decode upstream json-rpc: %w", err)
 	}
-	return m, nil
+	return m, nil, nil
 }
 
 func (p *HTTPQuarantineProxy) nextReqID() json.RawMessage {

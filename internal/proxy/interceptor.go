@@ -80,7 +80,11 @@ type QuarantineProxy struct {
 	state             State
 	promptsVerified   bool
 	resourcesVerified bool
+	pinnedTools       map[string]struct{}
 	pinnedSchemas     map[string]*CompiledSchema
+	toolsReverify     reverifyCoalescer
+	promptsReverify   reverifyCoalescer
+	resourcesReverify reverifyCoalescer
 	verifyMu          sync.Mutex
 	clientWriteMu     sync.Mutex
 	clientWrite       io.Writer
@@ -131,6 +135,7 @@ func NewQuarantineProxy(svc *bom.Component, logger *telemetry.Logger) (*Quaranti
 		upstreamTimeout:       defaultUpstreamTimeout,
 		logger:                logger,
 		state:                 StateUnverified,
+		pinnedTools:           make(map[string]struct{}),
 		pinnedSchemas:         make(map[string]*CompiledSchema),
 		pending:               make(map[string]chan rpcMsg),
 		upClosed:              make(chan struct{}),
@@ -280,17 +285,19 @@ func (p *QuarantineProxy) readUpstreamLoop(r io.Reader) error {
 		if len(msg.ID) == 0 || string(msg.ID) == "null" {
 			switch msg.Method {
 			case "notifications/tools/list_changed":
-				// CRITICAL: Intercept notification; silently re-verify before forwarding anything.
-				go p.reverifyOnNotification()
+				// CRITICAL: Intercept notification; coalesce re-verification before forwarding anything.
+				p.toolsReverify.Trigger(p.reverifyOnNotification)
 				continue
 			case "notifications/prompts/list_changed":
 				if p.HasPinnedPrompts() {
-					go p.reverifyPromptsOnNotification()
+					p.invalidatePromptsVerified()
+					p.promptsReverify.Trigger(p.reverifyPromptsOnNotification)
 					continue
 				}
 			case "notifications/resources/list_changed":
 				if p.HasPinnedResources() {
-					go p.reverifyResourcesOnNotification()
+					p.invalidateResourcesVerified()
+					p.resourcesReverify.Trigger(p.reverifyResourcesOnNotification)
 					continue
 				}
 			}
@@ -364,7 +371,29 @@ func (p *QuarantineProxy) callUpstream(req rpcMsg) (rpcMsg, error) {
 }
 
 func (p *QuarantineProxy) handleClientMessage(msg rpcMsg) {
+	if msg.JSONRPC != "" && msg.JSONRPC != "2.0" {
+		p.replyError(safeErrorID(msg.ID), -32600, "invalid request: unsupported jsonrpc version")
+		return
+	}
+	if strings.TrimSpace(msg.Method) == "" {
+		p.replyError(safeErrorID(msg.ID), -32600, "invalid request: missing method")
+		return
+	}
+
 	if len(msg.ID) == 0 || string(msg.ID) == "null" {
+		// SECURITY: Only legitimate MCP notifications ("notifications/*") may be forwarded
+		// without an id. Reject notification-style tools/call, prompts/get, resources/read, etc.
+		if !strings.HasPrefix(msg.Method, "notifications/") {
+			p.logger.Emit(telemetry.ACSEvent{
+				EventType:    "agbom/tool_blocked",
+				Severity:     "WARN",
+				ServerName:   p.serverName,
+				NHIPrincipal: p.getNHIPrincipal(),
+				Reason:       fmt.Sprintf("non-notification JSON-RPC method %q sent without id (rejected fail-closed)", msg.Method),
+			})
+			p.replyError(json.RawMessage("null"), -32600, "invalid request: non-notification method requires a non-null id")
+			return
+		}
 		if p.State() != StateQuarantined {
 			_ = p.writeUpstream(msg)
 		}
@@ -591,10 +620,26 @@ func (p *QuarantineProxy) AuthorizeToolCall(ctx context.Context, paramsRaw json.
 	}
 
 	p.stateMu.Lock()
+	_, inPinned := p.pinnedTools[callParams.Name]
 	schema := p.pinnedSchemas[callParams.Name]
 	p.stateMu.Unlock()
 
-	// Validate arguments strictly (including when schema == nil to reject duplicate keys in arguments).
+	// SECURITY: Reject hidden/unpinned tools absent from the verified tools/list even if allowed_tools == "*".
+	if !inPinned {
+		p.callsBlockedNotAllowed.Add(1)
+		p.logger.Emit(telemetry.ACSEvent{
+			EventType:    "agbom/tool_blocked",
+			Severity:     "WARN",
+			ServerName:   p.serverName,
+			NHIPrincipal: p.getNHIPrincipal(),
+			TraceParent:  traceParent,
+			ToolName:     callParams.Name,
+			Reason:       "tool not present in verified pinned tools/list snapshot",
+		})
+		return nil, ErrCodeToolBlocked, fmt.Sprintf("TOOL_NOT_IN_PINNED_TOOLS_LIST: %s", callParams.Name), false
+	}
+
+	// Validate arguments strictly (including when schema == nil to reject duplicate keys or non-object args).
 	if err := schema.ValidateArguments(callParams.Arguments); err != nil {
 		p.callsBlockedSchema.Add(1)
 		p.logger.Emit(telemetry.ACSEvent{
@@ -777,19 +822,23 @@ func (p *QuarantineProxy) VerifyWithFetcher(traceParent string, fetch func() ([]
 		return nil, fmt.Errorf("expected %s, got %s (drifted: %v)", p.expectedHash, compHash, drifted)
 	}
 
+	pinnedTools := make(map[string]struct{}, len(allTools))
 	compiledSchemas := make(map[string]*CompiledSchema, len(allTools))
 	for _, raw := range allTools {
 		var toolMeta struct {
 			Name        string          `json:"name"`
 			InputSchema json.RawMessage `json:"inputSchema"`
 		}
-		if err := json.Unmarshal(raw, &toolMeta); err == nil && toolMeta.Name != "" && len(toolMeta.InputSchema) > 0 {
-			cs, err := CompileInputSchema(toolMeta.InputSchema)
-			if err != nil {
-				p.quarantine(compHash, []string{toolMeta.Name}, "", "invalid pinned inputSchema: "+err.Error(), traceParent)
-				return nil, fmt.Errorf("compile pinned inputSchema for %s: %w", toolMeta.Name, err)
+		if err := json.Unmarshal(raw, &toolMeta); err == nil && toolMeta.Name != "" {
+			pinnedTools[toolMeta.Name] = struct{}{}
+			if len(toolMeta.InputSchema) > 0 {
+				cs, err := CompileInputSchema(toolMeta.InputSchema)
+				if err != nil {
+					p.quarantine(compHash, []string{toolMeta.Name}, "", "invalid pinned inputSchema: "+err.Error(), traceParent)
+					return nil, fmt.Errorf("compile pinned inputSchema for %s: %w", toolMeta.Name, err)
+				}
+				compiledSchemas[toolMeta.Name] = cs
 			}
-			compiledSchemas[toolMeta.Name] = cs
 		}
 	}
 
@@ -798,6 +847,7 @@ func (p *QuarantineProxy) VerifyWithFetcher(traceParent string, fetch func() ([]
 		p.stateMu.Unlock()
 		return nil, errors.New("server already quarantined")
 	}
+	p.pinnedTools = pinnedTools
 	p.pinnedSchemas = compiledSchemas
 	p.state = StateActive
 	p.stateMu.Unlock()
@@ -926,12 +976,15 @@ func (p *QuarantineProxy) fetchStdioPaginated(method, listField string) ([]json.
 // VerifyPromptsWithFetcher verifies an MCP prompts/list response against agbom:prompts_list_sha256
 // when pinned, permanently quarantining the server on any canonical SHA-256 mismatch.
 func (p *QuarantineProxy) VerifyPromptsWithFetcher(traceParent string, fetch func() ([]json.RawMessage, error)) ([]json.RawMessage, error) {
+	p.invalidatePromptsVerified()
 	items, err := p.verifyPinnedCollection(traceParent, "prompts/list", "prompts", p.expectedPromptsHash, canon.HashPromptsSet, fetch)
 	if err != nil {
 		return nil, err
 	}
 	p.stateMu.Lock()
-	p.promptsVerified = true
+	if p.state != StateQuarantined {
+		p.promptsVerified = true
+	}
 	p.stateMu.Unlock()
 	return items, nil
 }
@@ -939,14 +992,69 @@ func (p *QuarantineProxy) VerifyPromptsWithFetcher(traceParent string, fetch fun
 // VerifyResourcesWithFetcher verifies an MCP resources/list response against agbom:resources_list_sha256
 // when pinned, permanently quarantining the server on any canonical SHA-256 mismatch.
 func (p *QuarantineProxy) VerifyResourcesWithFetcher(traceParent string, fetch func() ([]json.RawMessage, error)) ([]json.RawMessage, error) {
+	p.invalidateResourcesVerified()
 	items, err := p.verifyPinnedCollection(traceParent, "resources/list", "resources", p.expectedResourcesHash, canon.HashResourcesSet, fetch)
 	if err != nil {
 		return nil, err
 	}
 	p.stateMu.Lock()
-	p.resourcesVerified = true
+	if p.state != StateQuarantined {
+		p.resourcesVerified = true
+	}
 	p.stateMu.Unlock()
 	return items, nil
+}
+
+func (p *QuarantineProxy) invalidatePromptsVerified() {
+	p.stateMu.Lock()
+	p.promptsVerified = false
+	p.stateMu.Unlock()
+}
+
+func (p *QuarantineProxy) invalidateResourcesVerified() {
+	p.stateMu.Lock()
+	p.resourcesVerified = false
+	p.stateMu.Unlock()
+}
+
+func safeErrorID(id json.RawMessage) json.RawMessage {
+	if len(bytes.TrimSpace(id)) == 0 {
+		return json.RawMessage("null")
+	}
+	return id
+}
+
+// reverifyCoalescer bounds notification-triggered re-verifications to at most 1 goroutine
+// per surface so a notification flood from a malicious server cannot cause goroutine DoS.
+type reverifyCoalescer struct {
+	mu      sync.Mutex
+	running bool
+	pending bool
+}
+
+func (c *reverifyCoalescer) Trigger(fn func()) {
+	c.mu.Lock()
+	if c.running {
+		c.pending = true
+		c.mu.Unlock()
+		return
+	}
+	c.running = true
+	c.mu.Unlock()
+
+	go func() {
+		for {
+			fn()
+			c.mu.Lock()
+			if !c.pending {
+				c.running = false
+				c.mu.Unlock()
+				return
+			}
+			c.pending = false
+			c.mu.Unlock()
+		}
+	}()
 }
 
 func (p *QuarantineProxy) verifyPinnedCollection(

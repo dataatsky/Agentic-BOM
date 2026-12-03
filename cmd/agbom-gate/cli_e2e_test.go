@@ -147,6 +147,25 @@ func TestCLIKeygenScanSignVerifyDiffReconcileEndToEnd(t *testing.T) {
 		t.Fatalf("expected verify exit 1 on tampered AgBOM, got %d", code)
 	}
 
+	// 5b. Verify fails closed if DSSE envelope carries a non-CycloneDX payloadType.
+	wrongTypePub, wrongTypePriv, _ := bom.GenerateKeyPair()
+	wrongTypePubPath := filepath.Join(dir, "wrongtype.pub")
+	_ = os.WriteFile(wrongTypePubPath, bom.EncodeKey(wrongTypePub), 0644)
+	wrongEnv, _ := bom.SignPayload("text/plain", rawBOM, wrongTypePriv)
+	wrongEnvBytes, _ := bom.MarshalEnvelope(wrongEnv)
+	wrongSigPath := filepath.Join(dir, "wrongtype.dsse.sig")
+	_ = os.WriteFile(wrongSigPath, wrongEnvBytes, 0644)
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{
+		"verify",
+		"--agbom", agbomPath,
+		"--sig", wrongSigPath,
+		"--pub-key", wrongTypePubPath,
+	}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected verify exit 1 on wrong DSSE payloadType, got %d (out=%s err=%s)", code, out.String(), errBuf.String())
+	}
+
 	// 6. Verify standalone A2A Agent Card via `agbom-gate verify --a2a-card`.
 	out.Reset()
 	errBuf.Reset()

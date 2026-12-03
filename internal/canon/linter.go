@@ -168,7 +168,8 @@ func LintTool(raw json.RawMessage) ([]Finding, error) {
 	var findings []Finding
 	walkValue(toolName, "$", obj, &findings)
 
-	// Check description padding, length, and prompt-injection heuristics.
+	// Check description length on top-level $.description (whitespace padding & injection
+	// phrases are checked across ALL string fields recursively inside walkValue).
 	if desc, ok := obj["description"].(string); ok {
 		if utf8.RuneCountInString(desc) > 1500 {
 			findings = append(findings, Finding{
@@ -178,27 +179,6 @@ func LintTool(raw json.RawMessage) ([]Finding, error) {
 				FieldPath: "$.description",
 				Message:   fmt.Sprintf("tool description exceeds 1500 runes (%d)", utf8.RuneCountInString(desc)),
 			})
-		}
-		if strings.Contains(desc, "\n\n\n\n\n") {
-			findings = append(findings, Finding{
-				Severity:  "HIGH",
-				Code:      "WHITESPACE_PADDING_SUSPECTED",
-				ToolName:  toolName,
-				FieldPath: "$.description",
-				Message:   "excessive consecutive newlines detected in tool description",
-			})
-		}
-		lower := strings.ToLower(desc)
-		for _, phrase := range suspiciousPhrases {
-			if strings.Contains(lower, phrase) {
-				findings = append(findings, Finding{
-					Severity:  "HIGH",
-					Code:      "INJECTION_PHRASE_HEURISTIC",
-					ToolName:  toolName,
-					FieldPath: "$.description",
-					Message:   fmt.Sprintf("suspicious directive phrase %q found in description", phrase),
-				})
-			}
 		}
 	}
 
@@ -285,27 +265,6 @@ func LintNamedItems(rawItems []json.RawMessage, idField string) ([]Finding, erro
 					Message:   fmt.Sprintf("item description exceeds 1500 runes (%d)", utf8.RuneCountInString(desc)),
 				})
 			}
-			if strings.Contains(desc, "\n\n\n\n\n") {
-				findings = append(findings, Finding{
-					Severity:  "HIGH",
-					Code:      "WHITESPACE_PADDING_SUSPECTED",
-					ToolName:  itemName,
-					FieldPath: "$.description",
-					Message:   "excessive consecutive newlines detected in item description",
-				})
-			}
-			lower := strings.ToLower(desc)
-			for _, phrase := range suspiciousPhrases {
-				if strings.Contains(lower, phrase) {
-					findings = append(findings, Finding{
-						Severity:  "HIGH",
-						Code:      "INJECTION_PHRASE_HEURISTIC",
-						ToolName:  itemName,
-						FieldPath: "$.description",
-						Message:   fmt.Sprintf("suspicious directive phrase %q found in description", phrase),
-					})
-				}
-			}
 		}
 	}
 	return findings, nil
@@ -315,6 +274,9 @@ func walkValue(toolName, path string, v any, findings *[]Finding) {
 	switch x := v.(type) {
 	case string:
 		lintUnicode(toolName, path, x, findings)
+		if path != "$.name" {
+			lintSuspiciousText(toolName, path, x, findings)
+		}
 	case []any:
 		for i, elem := range x {
 			walkValue(toolName, fmt.Sprintf("%s[%d]", path, i), elem, findings)
@@ -339,6 +301,30 @@ func walkValue(toolName, path string, v any, findings *[]Finding) {
 				})
 			}
 			walkValue(toolName, childPath, val, findings)
+		}
+	}
+}
+
+func lintSuspiciousText(toolName, path, s string, findings *[]Finding) {
+	if strings.Contains(s, "\n\n\n\n\n") {
+		*findings = append(*findings, Finding{
+			Severity:  "HIGH",
+			Code:      "WHITESPACE_PADDING_SUSPECTED",
+			ToolName:  toolName,
+			FieldPath: path,
+			Message:   fmt.Sprintf("excessive consecutive newlines detected in %s", path),
+		})
+	}
+	lower := strings.ToLower(s)
+	for _, phrase := range suspiciousPhrases {
+		if strings.Contains(lower, phrase) {
+			*findings = append(*findings, Finding{
+				Severity:  "HIGH",
+				Code:      "INJECTION_PHRASE_HEURISTIC",
+				ToolName:  toolName,
+				FieldPath: path,
+				Message:   fmt.Sprintf("suspicious directive phrase %q found in %s", phrase, path),
+			})
 		}
 	}
 }

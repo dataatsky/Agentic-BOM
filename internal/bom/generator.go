@@ -73,6 +73,7 @@ func DiscoverRepo(opts DiscoverOptions) (*DiscoveryReport, error) {
 		filepath.Join(".windsurf", "mcp.json"),
 		filepath.Join(".gemini", "settings.json"),
 	}
+	seenMCPServers := map[string]DiscoveredMCPTarget{}
 	for _, rel := range mcpConfigPaths {
 		raw, exists, err := readContainedOptionalFile(realRoot, filepath.Join(absRoot, rel))
 		if err != nil {
@@ -81,7 +82,7 @@ func DiscoverRepo(opts DiscoverOptions) (*DiscoveryReport, error) {
 		if !exists {
 			continue
 		}
-		if err := parseMCPConfig(rel, raw, report); err != nil {
+		if err := parseMCPConfig(rel, raw, seenMCPServers, report); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", rel, err)
 		}
 	}
@@ -519,7 +520,10 @@ func parsePnpmLock(raw []byte) []pkgEntry {
 	return out
 }
 
-func parseMCPConfig(relPath string, raw []byte, report *DiscoveryReport) error {
+func parseMCPConfig(relPath string, raw []byte, seenMCPServers map[string]DiscoveredMCPTarget, report *DiscoveryReport) error {
+	if _, err := canon.DecodeStrictJSON(raw); err != nil {
+		return err
+	}
 	var cfg struct {
 		MCPServers map[string]mcpServerEntry `json:"mcpServers"`
 		Servers    map[string]mcpServerEntry `json:"servers"`
@@ -582,14 +586,28 @@ func parseMCPConfig(relPath string, raw []byte, report *DiscoveryReport) error {
 			}
 		}
 
-		report.MCPTargets = append(report.MCPTargets, DiscoveredMCPTarget{
+		target := DiscoveredMCPTarget{
 			Name:       name,
 			SourceFile: filepath.ToSlash(relPath),
 			Transport:  transport,
 			Command:    entry.Command,
 			Args:       entry.Args,
 			URL:        entry.URL,
-		})
+		}
+		if prev, dup := seenMCPServers[name]; dup {
+			if prev.Transport != target.Transport || prev.Command != target.Command || prev.URL != target.URL || strings.Join(prev.Args, "\x00") != strings.Join(target.Args, "\x00") {
+				report.Findings = append(report.Findings, canon.Finding{
+					Severity:  "HIGH",
+					Code:      "DUPLICATE_MCP_SERVER_CONFIG",
+					ToolName:  name,
+					FieldPath: filepath.ToSlash(relPath),
+					Message:   fmt.Sprintf("conflicting MCP server definition for %q across %s and %s", name, prev.SourceFile, filepath.ToSlash(relPath)),
+				})
+			}
+			continue
+		}
+		seenMCPServers[name] = target
+		report.MCPTargets = append(report.MCPTargets, target)
 
 		props := []Property{
 			{Name: PropProtocol, Value: "mcp/2026-07"},
@@ -731,7 +749,7 @@ func collectPromptFiles(repoRoot string, explicit []string) []string {
 	}
 
 	for _, candidate := range []string{"system_prompt.md", "SYSTEM_PROMPT.md", "system_prompt.txt"} {
-		if _, err := os.Lstat(filepath.Join(repoRoot, candidate)); err == nil {
+		if info, err := os.Lstat(filepath.Join(repoRoot, candidate)); err == nil && !info.IsDir() {
 			add(candidate)
 		}
 	}
@@ -742,6 +760,9 @@ func collectPromptFiles(repoRoot string, explicit []string) []string {
 		matches, _ := filepath.Glob(filepath.Join(repoRoot, pattern))
 		sort.Strings(matches)
 		for _, m := range matches {
+			if info, err := os.Lstat(m); err != nil || info.IsDir() {
+				continue
+			}
 			if rel, err := filepath.Rel(repoRoot, m); err == nil {
 				add(rel)
 			}
