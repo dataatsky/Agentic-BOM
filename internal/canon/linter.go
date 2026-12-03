@@ -35,7 +35,7 @@ var suspiciousPhrases = []string{
 // where one tool's description or schema strings reference another tool's name (within the
 // same server or across supplied peer tool names).
 func LintToolSet(rawTools []json.RawMessage, extraPeerToolNames ...string) ([]Finding, error) {
-	allNamesSet := make(map[string]struct{}, len(rawTools)+len(extraPeerToolNames))
+	allNamesSet := make(map[string]struct{}, len(rawTools))
 	for _, peer := range extraPeerToolNames {
 		if p := strings.TrimSpace(peer); len(p) >= 4 {
 			allNamesSet[p] = struct{}{}
