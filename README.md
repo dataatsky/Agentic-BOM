@@ -13,6 +13,7 @@
 <p>
   <a href="https://github.com/dataatsky/Agentic-BOM/actions/workflows/ci.yml"><img src="https://github.com/dataatsky/Agentic-BOM/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/dataatsky/Agentic-BOM/actions/workflows/security.yml"><img src="https://github.com/dataatsky/Agentic-BOM/actions/workflows/security.yml/badge.svg" alt="Security" /></a>
+  <a href="https://dataatsky.github.io/Agentic-BOM/"><img src="https://img.shields.io/badge/Interactive%20Tutorial-Live%20Demo-8B5CF6?style=flat-square&logo=githubpages&logoColor=white" alt="Interactive Tutorial on GitHub Pages" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27+" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Dependencies-0%20External-10B981?style=flat-square" alt="Zero Dependencies" /></a>
   <a href="#-how-it-works"><img src="https://img.shields.io/badge/Standard-CycloneDX%201.6%20%7C%20OWASP%20AOS%20%26%20ACS-22D3EE?style=flat-square" alt="CycloneDX 1.6 and OWASP AOS/ACS" /></a>
@@ -22,7 +23,7 @@
 
 <p>
   <a href="#-quickstart--live-rug-pull-quarantine-demo"><strong>⚡ 30-Second Demo</strong></a> ·
-  <a href="docs/tutorial.html"><strong>🎓 Interactive Tutorial</strong></a> ·
+  <a href="https://dataatsky.github.io/Agentic-BOM/"><strong>🎓 Interactive Tutorial</strong></a> ·
   <a href="docs/enterprise-deployment.md"><strong>🏢 Enterprise Guide</strong></a> ·
   <a href="examples/"><strong>🐳 Docker & K8s Templates</strong></a> ·
   <a href="SECURITY.md"><strong>🔒 Security Policy</strong></a>
@@ -270,7 +271,7 @@ Included in [`.github/workflows/agbom-diff.yml`](.github/workflows/agbom-diff.ym
 ## 📚 Documentation & Deployment Examples
 
 - 🏢 **Enterprise Deployment & Integration Guide:** [`docs/enterprise-deployment.md`](docs/enterprise-deployment.md) — covers IDE stdio wrapping, Kubernetes sidecars, central multi-server gateways, CI/CD & KMS/Sigstore signing, HITL approval webhooks, SOC reconciliation, and a 30-60-90 day rollout playbook.
-- 🎓 **Interactive Browser Tutorial:** [`docs/tutorial.html`](docs/tutorial.html) — 100% offline, 6-module hands-on walkthrough of RFC 8785 JCS, Ed25519 DSSE, Quarantine Proxy, PR Authority Diff, and Shadow AI Reconciliation.
+- 🎓 **Interactive Browser Tutorial:** [**Launch Live on GitHub Pages**](https://dataatsky.github.io/Agentic-BOM/) (or open [`docs/tutorial.html`](docs/tutorial.html) offline) — 100% self-contained, 6-module hands-on walkthrough of RFC 8785 JCS, Ed25519 DSSE, Quarantine Proxy, PR Authority Diff, and Shadow AI Reconciliation.
 - 🐳 **Ready-to-Use Deployment Templates (`examples/`):**
   - [`examples/Dockerfile`](examples/Dockerfile) — multi-stage static Go build on `gcr.io/distroless/static-debian12:nonroot`.
   - [`examples/routes.json`](examples/routes.json) — multi-server gateway route manifest with per-route mTLS & brokered OBO configuration.
